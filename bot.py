@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""BTC/JPY 日足トレンドフォロー bot（フェーズ1: ドライラン/ペーパートレード）。
+cronで1日1回。AI不使用・ルールベースのみ。標準ライブラリのみで動く。
+
+使い方:
+  python3 bot.py                 # ドライラン（デフォルト）。ペーパー口座を更新
+  python3 bot.py --dry-run --check   # 状態を変えずシグナルだけ表示
+  python3 bot.py --live          # ライブ。フェーズ1では実装を意図的にブロックしている（下記参照）
+
+終了コード: 0=正常 1=エラー 2=データ異常(古い/欠損) 3=ライブ拒否
+"""
+import argparse, json, math, os, sys, time, datetime as dt, urllib.request
+from pathlib import Path
+
+from strategy import composite, target_from_avg, DEFAULT_LOOKBACKS
+from notify import alert, ping_healthcheck
+
+HOME = Path(os.environ.get("BTC_TREND_HOME", Path(__file__).parent))
+STATE = HOME / "state" / "paper_state.json"
+LAST_OK = HOME / "state" / "last_ok.json"
+LOGDIR = HOME / "logs"
+PAIR = "btc_jpy"
+FEE = 0.0010          # テイカー（成行）。bitbank BTC/JPY現物: メイカー0% / テイカー0.10%
+SLIP = 0.0010         # スリッページ想定（バックテストと同じ）
+MIN_LOT = 0.0001      # bitbank BTC/JPY 最小注文数量
+BAND = 0.05           # 目標比率との差がこれ未満ならリバランスしない
+DAY_MS = 86_400_000
+NEED_BARS = max(DEFAULT_LOOKBACKS) + 5
+
+
+class DataError(Exception):
+    pass
+
+
+def http_json(url, retries=3):
+    last = None
+    for i in range(retries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "btc-trend/1.0"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                j = json.load(r)
+            if j.get("success") != 1:
+                raise DataError(f"API success!=1: {str(j)[:200]}")
+            return j["data"]
+        except Exception as e:  # noqa
+            last = e
+            time.sleep(2 * (i + 1))
+    raise DataError(f"取得失敗 {url}: {last}")
+
+
+def fetch_bars(now_utc: dt.datetime):
+    """直近2年分の日足。bitbankの日足は UTC0:00区切り(JST9:00)。ts=足の開始時刻(ms)。"""
+    bars = {}
+    for y in (now_utc.year - 1, now_utc.year):
+        data = http_json(f"https://public.bitbank.cc/{PAIR}/candlestick/1day/{y}")
+        for o, h, l, c, v, ts in data["candlestick"][0]["ohlcv"]:
+            bars[int(ts)] = dict(ts=int(ts), o=float(o), h=float(h), l=float(l), c=float(c), v=float(v))
+    return [bars[k] for k in sorted(bars)]
+
+
+def validate(bars, now_utc: dt.datetime):
+    """未確定足を除外し、鮮度・欠損・異常値を検査。完成した足のリストを返す。"""
+    now_ms = int(now_utc.timestamp() * 1000)
+    done = [b for b in bars if b["ts"] + DAY_MS <= now_ms]
+    if len(done) < NEED_BARS:
+        raise DataError(f"足が足りない: {len(done)}本 < {NEED_BARS}")
+    expected_start = (now_ms // DAY_MS) * DAY_MS - DAY_MS      # 直近に確定したはずの足の開始時刻
+    latest = done[-1]
+    if latest["ts"] != expected_start:
+        got = dt.datetime.fromtimestamp(latest["ts"] / 1000, dt.timezone.utc).strftime("%Y-%m-%d")
+        exp = dt.datetime.fromtimestamp(expected_start / 1000, dt.timezone.utc).strftime("%Y-%m-%d")
+        raise DataError(f"STALE: 最新の確定足={got}(UTC日付) だが期待は{exp}")
+    recent = done[-NEED_BARS:]
+    for a, b in zip(recent, recent[1:]):
+        if b["ts"] - a["ts"] != DAY_MS:
+            raise DataError("GAP: 直近データに欠損日あり")
+    for b in recent:
+        if not (b["l"] <= min(b["o"], b["c"]) and b["h"] >= max(b["o"], b["c"]) and b["l"] > 0):
+            raise DataError(f"異常な足: {b}")
+    for a, b in zip(recent, recent[1:]):
+        if abs(b["c"] / a["c"] - 1) > 0.5:
+            raise DataError(f"前日比±50%超の異常値: {b}")
+    return done
+
+
+def bar_date(b):
+    return dt.datetime.fromtimestamp(b["ts"] / 1000, dt.timezone.utc).strftime("%Y-%m-%d")
+
+
+def load_state(capital):
+    if STATE.exists():
+        return json.loads(STATE.read_text())
+    return dict(initial_jpy=capital, cash_jpy=float(capital), btc=0.0, last_bar=None, trades=[], created=now_jst_str())
+
+
+def save_state(s):
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp"); tmp.write_text(json.dumps(s, indent=2, ensure_ascii=False)); tmp.replace(STATE)
+
+
+def now_jst_str():
+    return dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).strftime("%Y-%m-%d %H:%M:%S JST")
+
+
+def log_decision(rec):
+    LOGDIR.mkdir(parents=True, exist_ok=True)
+    with open(LOGDIR / "decisions.jsonl", "a") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def market_prices(fallback_close):
+    """成行想定の価格。ticker(最良売/買気配)を使い、取れなければ直近終値で代用(警告)。"""
+    try:
+        t = http_json(f"https://public.bitbank.cc/{PAIR}/ticker", retries=2)
+        return float(t["sell"]), float(t["buy"]), "ticker"       # (買う時の価格=ask, 売る時=bid)
+    except Exception as e:  # noqa
+        alert("WARN", "ticker取得失敗: 終値で代用", str(e))
+        return fallback_close, fallback_close, "close_fallback"
+
+
+# ---------------------------------------------------------------- ライブ（フェーズ1ではブロック）
+def live_guard():
+    """ライブ実行の前提条件。フェーズ1では満たしても実装が無いので必ず拒否する。
+    フェーズ2で bitbank private API(発注: POST /v1/user/spot/order, type=market, 要HMAC署名)を実装する際、
+    ここに「--live フラグ + BITBANK_API_KEY/SECRET + BITBANK_LIVE_CONFIRM=YES_REAL_MONEY」を要求する。"""
+    problems = []
+    if not os.environ.get("BITBANK_API_KEY") or not os.environ.get("BITBANK_API_SECRET"):
+        problems.append("BITBANK_API_KEY / BITBANK_API_SECRET が未設定")
+    if os.environ.get("BITBANK_LIVE_CONFIRM") != "YES_REAL_MONEY":
+        problems.append("BITBANK_LIVE_CONFIRM=YES_REAL_MONEY が未設定")
+    problems.append("ライブ発注はフェーズ1では未実装（たくみくんの明示GO後にフェーズ2で実装）")
+    return problems
+
+
+def run(args):
+    now_utc = dt.datetime.fromisoformat(args.now) if args.now else dt.datetime.now(dt.timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=dt.timezone.utc)
+    started = dt.datetime.now(dt.timezone.utc)
+
+    if args.live:
+        probs = live_guard()
+        alert("ERROR", "ライブ実行を拒否", " / ".join(probs))
+        return 3
+
+    bars = fetch_bars(now_utc) if not args.data_file else json.loads(Path(args.data_file).read_text())
+    done = validate(bars, now_utc)
+    latest = done[-1]; latest_date = bar_date(latest)
+
+    close = [b["c"] for b in done]; high = [b["h"] for b in done]; low = [b["l"] for b in done]
+    avg, subs = composite(close, high, low, DEFAULT_LOOKBACKS)
+    target = target_from_avg(avg[-1], args.signal)
+    sub_now = {n: s[-1] for n, s in zip(DEFAULT_LOOKBACKS, subs)}
+
+    st = load_state(args.capital)
+    ask, bid, price_src = market_prices(latest["c"])
+    equity = st["cash_jpy"] + st["btc"] * bid
+    weight = (st["btc"] * bid / equity) if equity > 0 else 0.0
+
+    rec = dict(run_jst=now_jst_str(), mode="dry-run", bar_utc=latest_date, close=latest["c"], sub_signals=sub_now,
+               avg=avg[-1], signal_mode=args.signal, target_weight=target, current_weight=round(weight, 4),
+               equity_jpy=round(equity), price_src=price_src)
+
+    if st["last_bar"] == latest_date and not args.force:
+        rec["action"] = "SKIP(この足は処理済み)"
+        print(json.dumps(rec, ensure_ascii=False)); log_decision(rec)
+        mark_ok(started, latest_date, st, bid)
+        return 0
+
+    action = "HOLD"; order = None
+    diff_w = target - weight
+    if abs(diff_w) >= BAND:
+        if diff_w > 0:   # 買い
+            spend = min(st["cash_jpy"], diff_w * equity)
+            qty = math.floor(spend / (ask * (1 + SLIP) * (1 + FEE)) / MIN_LOT) * MIN_LOT
+            if qty >= MIN_LOT - 1e-12:
+                px = ask * (1 + SLIP); cost = qty * px * (1 + FEE)
+                order = dict(side="BUY", qty=round(qty, 4), price=round(px), fee_jpy=round(qty * px * FEE), jpy=round(cost))
+                if not args.check:
+                    st["cash_jpy"] -= cost; st["btc"] += qty
+            else:
+                action = "HOLD(最小ロット未満)"
+        else:            # 売り
+            qty = st["btc"] if target == 0 else math.floor(min(st["btc"], -diff_w * equity / bid) / MIN_LOT) * MIN_LOT
+            if qty >= MIN_LOT - 1e-12:
+                px = bid * (1 - SLIP); proceeds = qty * px * (1 - FEE)
+                order = dict(side="SELL", qty=round(qty, 8), price=round(px), fee_jpy=round(qty * px * FEE), jpy=round(proceeds))
+                if not args.check:
+                    st["cash_jpy"] += proceeds; st["btc"] -= qty
+                    if st["btc"] < MIN_LOT: st["btc"] = 0.0
+    if order:
+        action = f"{order['side']} {order['qty']} BTC @ {order['price']:,} (手数料{order['fee_jpy']:,}円)"
+    rec["action"] = action; rec["order"] = order
+    rec["paper_after"] = dict(cash_jpy=round(st["cash_jpy"]), btc=st["btc"], equity_jpy=round(st["cash_jpy"] + st["btc"] * bid))
+
+    print(json.dumps(rec, ensure_ascii=False, indent=2))
+    if args.check:
+        return 0
+    if order:
+        st["trades"].append(dict(rec_time=now_jst_str(), bar=latest_date, **order))
+        alert("INFO", f"[DRY-RUN] 売買シグナル {order['side']}", f"{action} / 判定足={latest_date} 合成={avg[-1]:.2f} {sub_now}")
+        # 売買が発生した日はWebhookにもINFO通知したい場合: 下を有効化
+        if os.environ.get("NOTIFY_TRADES") == "1":
+            alert("WARN", f"[DRY-RUN] {order['side']}", action)
+    st["last_bar"] = latest_date
+    save_state(st); log_decision(rec)
+    mark_ok(started, latest_date, st, bid)
+    return 0
+
+
+def mark_ok(started, latest_date, st, px):
+    LAST_OK.parent.mkdir(parents=True, exist_ok=True)
+    LAST_OK.write_text(json.dumps(dict(finished_utc=dt.datetime.now(dt.timezone.utc).isoformat(), bar=latest_date,
+                                       position="LONG" if st["btc"] > 0 else "CASH"), ensure_ascii=False))
+    ping_healthcheck(True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dry-run", action="store_true", help="(デフォルト) ペーパートレード")
+    ap.add_argument("--live", action="store_true", help="ライブ(フェーズ1では拒否される)")
+    ap.add_argument("--check", action="store_true", help="状態を更新せず判定だけ表示")
+    ap.add_argument("--force", action="store_true", help="処理済みの足でも再処理")
+    ap.add_argument("--signal", choices=["binary", "partial"], default="binary")
+    ap.add_argument("--capital", type=float, default=float(os.environ.get("PAPER_CAPITAL", 1_000_000)), help="ペーパー初期資金(JPY)")
+    ap.add_argument("--now", help="テスト用: 現在時刻を上書き(ISO, UTC)")
+    ap.add_argument("--data-file", help="テスト用: ローソク足JSONを使用")
+    args = ap.parse_args()
+    LOGDIR.mkdir(parents=True, exist_ok=True)
+    try:
+        return run(args)
+    except DataError as e:
+        alert("ERROR", "データ異常（古い/欠損）: 売買せず終了", str(e))
+        ping_healthcheck(False)
+        return 2
+    except Exception as e:  # noqa
+        import traceback
+        alert("ERROR", "bot実行失敗", f"{type(e).__name__}: {e}\n{traceback.format_exc()[-800:]}")
+        ping_healthcheck(False)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

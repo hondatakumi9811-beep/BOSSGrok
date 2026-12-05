@@ -1,0 +1,38 @@
+# Dead-man switch. Fails when the last successful paper run is older than 30h.
+# 02:00 UTC = 11:00 JST, 12:00 UTC = 21:00 JST (same hours as crontab.example).
+name: デッドマン監視
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+    - cron: "0 12 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: btc-trend-watchdog
+  cancel-in-progress: false
+
+jobs:
+  deadman:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Check last successful run
+        env:
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+          WATCHDOG_MAX_AGE_H: "30"
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 watchdog.py

@@ -1,0 +1,77 @@
+# Locks the phase-1 guarantee: bot.py --live must exit 3, and the dead-man
+# check must fail once the last success is older than 30 hours.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Syntax check
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m py_compile bot.py strategy.py notify.py watchdog.py fetch_data.py backtest.py
+
+      - name: Live trading stays blocked
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set +e
+          python3 bot.py --live > /tmp/live.txt 2>&1
+          code=$?
+          cat /tmp/live.txt
+          if [ "$code" -ne 3 ]; then
+            echo "::error::expected bot.py --live to exit 3, got ${code}"
+            exit 1
+          fi
+          echo "live trading is blocked (exit 3)"
+
+      - name: Watchdog age threshold
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          fresh=$(mktemp -d)
+          stale=$(mktemp -d)
+          python3 - "$fresh" "$stale" << 'PY'
+          import json, sys, datetime as dt
+          from pathlib import Path
+          fresh, stale = Path(sys.argv[1]), Path(sys.argv[2])
+          now = dt.datetime.now(dt.timezone.utc)
+          for home, when in ((fresh, now), (stale, now - dt.timedelta(hours=31))):
+              path = home / "state"
+              path.mkdir(parents=True)
+              (path / "last_ok.json").write_text(json.dumps({
+                  "finished_utc": when.isoformat(),
+                  "bar": "2099-01-01",
+                  "position": "CASH",
+              }))
+          PY
+          BTC_TREND_HOME="$fresh" python3 watchdog.py
+          set +e
+          BTC_TREND_HOME="$stale" python3 watchdog.py > /tmp/watchdog-stale.txt 2>&1
+          code=$?
+          cat /tmp/watchdog-stale.txt
+          if [ "$code" -ne 2 ]; then
+            echo "::error::expected stale watchdog to exit 2, got ${code}"
+            exit 1
+          fi
+          echo "stale watchdog fails (exit 2)"

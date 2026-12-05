@@ -1,0 +1,11 @@
+# 本番のスケジュールは GitHub Actions
+#   .github/workflows/paper-trade.yml  … 00:10 UTC と 00:40 UTC
+#   .github/workflows/watchdog.yml     … 02:00 UTC と 12:00 UTC
+# 下は、同じリポジトリを手元の cron で動かす場合の例。パスは設置場所に合わせる。
+# bitbank の日足は UTC 0:00 = JST 9:00 に確定。確定の10分後に判定、30分後にリトライ（処理済みなら SKIP）。
+CRON_TZ=Asia/Tokyo
+10 9  * * * /path/to/BOSSGrok/run_daily.sh
+40 9  * * * /path/to/BOSSGrok/run_daily.sh
+# デッドマンスイッチ: 最終正常実行から30時間超なら警告（bot と別エントリ）
+0 11 * * * cd /path/to/BOSSGrok && /usr/bin/env python3 watchdog.py >> logs/cron.log 2>&1
+0 21 * * * cd /path/to/BOSSGrok && /usr/bin/env python3 watchdog.py >> logs/cron.log 2>&1
