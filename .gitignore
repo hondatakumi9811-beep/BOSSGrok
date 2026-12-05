@@ -1,0 +1,16 @@
+# Local secrets. Copy env.sh.example to env.sh and chmod 600. Never commit env.sh.
+env.sh
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Local cron output. Actions commits logs/decisions.jsonl and logs/alerts.log.
+logs/cron.log
+
+# Interrupted atomic writes from bot.py
+state/*.tmp

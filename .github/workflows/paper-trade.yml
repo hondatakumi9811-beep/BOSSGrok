@@ -1,0 +1,110 @@
+# BTC/JPY paper trade. Dry-run only: this file never passes --live.
+# bitbank daily candles close at 00:00 UTC (09:00 JST). Decide 10 minutes later
+# and retry 30 minutes after that. A bar already recorded in state is skipped.
+name: 日次ペーパートレード
+
+on:
+  schedule:
+    - cron: "10 0 * * *" # 00:10 UTC = 09:10 JST
+    - cron: "40 0 * * *" # 00:40 UTC = 09:40 JST retry
+  workflow_dispatch:
+
+# contents: write のみ。state/ と logs/ を実行ブランチへ push するために使う。
+# スケジュールは default branch (main) だけで起動するので、日次の push 先は main。
+permissions:
+  contents: write
+
+concurrency:
+  group: btc-trend-paper
+  cancel-in-progress: false
+
+jobs:
+  dry-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      # Used only when state/paper_state.json does not exist yet.
+      PAPER_CAPITAL: "1000000"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: true
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Run bot (dry-run)
+        id: bot
+        env:
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+          HEALTHCHECK_URL: ${{ secrets.HEALTHCHECK_URL }}
+        run: |
+          set +e
+          python3 bot.py --dry-run
+          code=$?
+          echo "code=${code}" >> "$GITHUB_OUTPUT"
+          echo "bot.py exit code: ${code}"
+          exit 0
+
+      - name: Commit state and logs
+        if: steps.bot.outcome == 'success'
+        env:
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -d state ]; then git add -- state; fi
+          if [ -d logs ]; then git add -- logs; fi
+          if git diff --cached --quiet; then
+            echo "No changes under state/ or logs/"
+            exit 0
+          fi
+          python3 - << 'PY'
+          import json
+          from pathlib import Path
+          msg = "chore: persist paper-trade state and logs"
+          path = Path("logs/decisions.jsonl")
+          if path.exists():
+              lines = [ln for ln in path.read_text().splitlines() if ln.strip()]
+              if lines:
+                  rec = json.loads(lines[-1])
+                  signal = "CASH" if float(rec.get("target_weight", 1)) == 0.0 else "LONG"
+                  action = str(rec.get("action", "")).replace("\n", " ")
+                  msg = f"chore: bar {rec.get('bar_utc')} signal {signal} action {action}"
+          Path("/tmp/commit-msg.txt").write_text(msg + "\n")
+          PY
+          git commit -F /tmp/commit-msg.txt
+          git status --short
+          set +e
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+          pushed=$?
+          if [ "$pushed" -ne 0 ]; then
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+            pushed=$?
+          fi
+          if [ "$pushed" -ne 0 ]; then
+            python3 -c 'from notify import alert; alert("ERROR", "state/logs を push できませんでした", "紙の状態がリポジトリに残っていません。Settings → Actions → General → Workflow permissions が Read and write か確認してください。")'
+            exit 1
+          fi
+
+      - name: Fail the job when the bot exits nonzero
+        if: always() && steps.bot.outputs.code != '0'
+        env:
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+          BOT_CODE: ${{ steps.bot.outputs.code }}
+        run: |
+          echo "::error::bot.py exited ${BOT_CODE} (0=ok, 1=error, 2=stale/bad data, 3=live refused)"
+          # Exits 1, 2, and 3 already call notify.alert inside bot.py, which posts
+          # to ALERT_WEBHOOK_URL when that secret is set. Any other nonzero exit
+          # died before that, so post once from here.
+          if [ "${BOT_CODE}" != "1" ] && [ "${BOT_CODE}" != "2" ] && [ "${BOT_CODE}" != "3" ]; then
+            python3 -c 'import os; from notify import alert; alert("ERROR", "botが異常終了", "exit=%s" % os.environ.get("BOT_CODE", ""))' || true
+          fi
+          exit 1
