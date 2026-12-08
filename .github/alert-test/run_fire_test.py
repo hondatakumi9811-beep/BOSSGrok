@@ -48,6 +48,37 @@ def _list_issues():
     return [i for i in data if "pull_request" not in i]
 
 
+def _gh(method: str, url: str, payload=None):
+    import json, urllib.request, urllib.error
+    token = os.environ["GITHUB_TOKEN"]
+    data = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(
+        url, data=data, method=method,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "User-Agent": "btc-trend/1.0",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            raw = r.read()
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        raise SystemExit(f"GitHub API {e.code} {method} {url.split('?')[0]}: {e.read()[:300]!r}") from None
+
+
+def _close_issue(item, comment: str) -> None:
+    repo = os.environ["GITHUB_REPOSITORY"]
+    num = item["number"]
+    base = f"https://api.github.com/repos/{repo}/issues/{num}"
+    _gh("POST", base + "/comments", {"body": comment})
+    _gh("PATCH", base, {"state": "closed", "state_reason": "completed"})
+    print(f"CLOSED_ISSUE_URL={item['html_url']}")
+
+
 def _wait_issue(title: str):
     last = []
     for _ in range(6):
@@ -111,6 +142,8 @@ def main():
     if not stale_only:
         stale_issue = _wait_issue(STALE_TITLE)
         print("STALE_ISSUE_URL=" + stale_issue["html_url"])
+        _close_issue(test_issue, "P3 の発火テストで作られた Issue。本番障害ではない。通知経路が動いたことを確認したので閉じる。")
+        _close_issue(stale_issue, "P3 の発火テストで、人工的に古い足を渡して STALE（終了コード 2）を確認したときの Issue。市場データの異常ではない。本番の state は変更していない。")
     after = _snapshot()
     if before != after:
         raise SystemExit(f"real state changed: {before} -> {after}")
