@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 concurrency:
   group: btc-trend-watchdog
@@ -33,6 +34,7 @@ jobs:
       - name: Check last successful run
         env:
           ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WATCHDOG_MAX_AGE_H: "30"
           PYTHONDONTWRITEBYTECODE: "1"
         run: python3 watchdog.py

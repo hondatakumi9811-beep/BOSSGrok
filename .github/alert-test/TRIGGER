@@ -1,0 +1,1 @@
+P3 通知発火テストのトリガー。このファイルを main に push すると .github/workflows/alert-fire-test.yml が動く。本番の売買ではない。

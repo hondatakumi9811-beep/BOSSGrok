@@ -9,10 +9,12 @@ on:
     - cron: "40 0 * * *" # 00:40 UTC = 09:40 JST retry
   workflow_dispatch:
 
-# contents: write のみ。state/ と logs/ を実行ブランチへ push するために使う。
+# contents: write は state/ と logs/ を実行ブランチへ戻すため。
+# issues: write は失敗・STALE のとき notify.py がラベル alert の Issue を作るため。
 # スケジュールは default branch (main) だけで起動するので、日次の push 先は main。
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: btc-trend-paper
@@ -26,6 +28,9 @@ jobs:
       PYTHONDONTWRITEBYTECODE: "1"
       # Used only when state/paper_state.json does not exist yet.
       PAPER_CAPITAL: "1000000"
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+      HEALTHCHECK_URL: ${{ secrets.HEALTHCHECK_URL }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -40,9 +45,6 @@ jobs:
 
       - name: Run bot (dry-run)
         id: bot
-        env:
-          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
-          HEALTHCHECK_URL: ${{ secrets.HEALTHCHECK_URL }}
         run: |
           set +e
           python3 bot.py --dry-run
@@ -53,8 +55,6 @@ jobs:
 
       - name: Commit state and logs
         if: steps.bot.outcome == 'success'
-        env:
-          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -97,7 +97,6 @@ jobs:
       - name: Fail the job when the bot exits nonzero
         if: always() && steps.bot.outputs.code != '0'
         env:
-          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
           BOT_CODE: ${{ steps.bot.outputs.code }}
         run: |
           echo "::error::bot.py exited ${BOT_CODE} (0=ok, 1=error, 2=stale/bad data, 3=live refused)"

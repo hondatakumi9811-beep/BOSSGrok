@@ -1,0 +1,39 @@
+# P3 fire test. Pushing .github/alert-test/** on main runs the real notify path
+# and the stale-data branch. It does not trade and does not write repo state.
+name: 通知発火テスト
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/alert-test/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  fire:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: TEST alert and artificial stale bar
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 .github/alert-test/run_fire_test.py
+
+      - name: Real paper state was not modified
+        run: git diff --exit-code -- state logs

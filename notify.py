@@ -1,10 +1,16 @@
-"""通知: 常にログ(logs/alerts.log)へ追記。環境変数 ALERT_WEBHOOK_URL があれば Webhook にもPOST。
-Discord Webhook形式({"content": ...})とSlack形式({"text": ...})の両方のキーを送る。
-失敗してもbot本体は止めない（Webhook送信エラーはalerts.logに記録）。標準ライブラリのみ。"""
-import json, os, datetime as dt, urllib.request
+"""通知: 常にログ(logs/alerts.log)へ追記。
+ALERT_WEBHOOK_URL があれば Webhook にも POST（WARN 以上。Discord / Slack 両対応）。
+GitHub Actions 上の失敗・データ異常（ERROR / CRITICAL）は、ラベル alert の Issue を作るか、
+同じ標題の open issue にコメントする。GITHUB_TOKEN と issues: write が必要。
+INFO は Webhook にも Issue にも出さない。失敗しても bot 本体は止めない。標準ライブラリのみ。
+意図的なライブ拒否（標題に「ライブ実行を拒否」）は Issue にしない。
+"""
+import json, os, datetime as dt, urllib.request, urllib.error
 from pathlib import Path
+from urllib.parse import urlencode
 
 LOGDIR = Path(os.environ.get("BTC_TREND_HOME", Path(__file__).parent)) / "logs"
+_ISSUE_LEVELS = {"ERROR", "CRITICAL"}
 
 
 def _now():
@@ -14,11 +20,128 @@ def _now():
 def _redact(text: str) -> str:
     """ログや Actions の出力に Webhook URL を残さない（state/logs はリポジトリにコミットされる）。"""
     redacted = text
-    for key in ("ALERT_WEBHOOK_URL", "HEALTHCHECK_URL"):
+    for key in ("ALERT_WEBHOOK_URL", "HEALTHCHECK_URL", "GITHUB_TOKEN"):
         secret = os.environ.get(key, "").strip()
         if secret:
             redacted = redacted.replace(secret, "<redacted>")
     return redacted
+
+
+def _log_warn(text: str) -> None:
+    LOGDIR.mkdir(parents=True, exist_ok=True)
+    line = _redact(f"[{_now()}] [WARN] {text}")
+    with open(LOGDIR / "alerts.log", "a") as f:
+        f.write(line + "\n")
+    print(line)
+
+
+def _gh(method: str, url: str, token: str, payload=None):
+    data = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(
+        url, data=data, method=method,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "User-Agent": "btc-trend/1.0",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            raw = r.read()
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        body = e.read()[:300]
+        raise RuntimeError(f"GitHub API {e.code}: {body!r}") from None
+
+
+def _issue_title(level: str, title: str) -> str:
+    return f"[{level}] btc-trend: {title}"[:200]
+
+
+def _issue_body(level: str, title: str, message: str) -> str:
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    run = f"{server}/{repo}/actions/runs/{run_id}" if repo and run_id else ""
+    workflow = os.environ.get("GITHUB_WORKFLOW", "")
+    ref = os.environ.get("GITHUB_REF", "")
+    text = _redact(message or "")[:6000]
+    lines = [
+        f"**[{level}] {title}**",
+        "",
+        text,
+        "",
+        f"- 時刻: {_now()}",
+        f"- workflow: {workflow}",
+        f"- ref: {ref}",
+    ]
+    if run:
+        lines.append(f"- run: {run}")
+    if title.startswith("TEST"):
+        lines += ["", "これは本番障害ではない。通知経路の発火テスト。"]
+    lines += ["", "同じ標題の open issue があるときは、新規作成せずコメントで更新する。"]
+    return "\n".join(lines)
+
+
+def _ensure_alert_label(token: str, repo: str) -> None:
+    base = f"https://api.github.com/repos/{repo}/labels"
+    try:
+        _gh("GET", f"{base}/alert", token)
+    except RuntimeError as e:
+        if "404" not in str(e):
+            raise
+        _gh("POST", base, token, {
+            "name": "alert",
+            "color": "b60205",
+            "description": "btc-trend の失敗・データ異常",
+        })
+
+
+def _upsert_alert_issue(token: str, repo: str, level: str, title: str, message: str) -> None:
+    _ensure_alert_label(token, repo)
+    want = _issue_title(level, title)
+    body = _issue_body(level, title, message)
+    qs = urlencode({"state": "open", "labels": "alert", "per_page": "100"})
+    found = _gh("GET", f"https://api.github.com/repos/{repo}/issues?{qs}", token)
+    match = None
+    for item in found if isinstance(found, list) else []:
+        if "pull_request" in item:
+            continue
+        if item.get("title") == want:
+            match = item
+            break
+    if match:
+        _gh("POST", match["comments_url"], token, {"body": body})
+        print(f"GitHub issue updated: {match.get('html_url')}")
+        return
+    created = _gh("POST", f"https://api.github.com/repos/{repo}/issues", token, {
+        "title": want,
+        "body": body,
+        "labels": ["alert"],
+    })
+    print(f"GitHub issue created: {created.get('html_url')}")
+
+
+def _actions_issue(level: str, title: str, message: str) -> None:
+    """Actions 上の失敗・STALE だけ Issue にする。手元実行や INFO/WARN は何もしない。"""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    if os.environ.get("BTC_TREND_NO_ISSUE") == "1":
+        return
+    if level not in _ISSUE_LEVELS:
+        return
+    if "ライブ実行を拒否" in title:
+        return
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if not token or "/" not in repo:
+        return
+    try:
+        _upsert_alert_issue(token, repo, level, title, message)
+    except Exception as e:  # noqa
+        _log_warn(f"GitHub issue通知失敗: {e}")
 
 
 def alert(level: str, title: str, message: str = "") -> None:
@@ -38,11 +161,12 @@ def alert(level: str, title: str, message: str = "") -> None:
         except Exception as e:  # noqa
             with open(LOGDIR / "alerts.log", "a") as f:
                 f.write(_redact(f"[{_now()}] [WARN] webhook送信失敗: {e}") + "\n")
+    _actions_issue(level, title, message)
 
 
 def ping_healthcheck(ok: bool = True) -> None:
     """HEALTHCHECK_URL (例: https://hc-ping.com/<uuid>) があれば成功時にping、失敗時は /fail へ。
-    外部のデッドマンスイッチ: ping が途絶えるとサービス側が通知してくれる（箱ごと止まっても検知できる）。"""
+    外部のデッドマンスイッチ: ping が途絶えるとサービス側が通知してくれる（箱ごと止まっても気づける）。"""
     url = os.environ.get("HEALTHCHECK_URL", "").strip()
     if not url:
         return

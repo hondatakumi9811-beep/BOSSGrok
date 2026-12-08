@@ -28,11 +28,12 @@ jobs:
       - name: Syntax check
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python3 -m py_compile bot.py strategy.py notify.py watchdog.py fetch_data.py backtest.py
+        run: python3 -m py_compile bot.py strategy.py notify.py watchdog.py fetch_data.py backtest.py weekly_report.py .github/alert-test/make_stale_bars.py .github/alert-test/run_fire_test.py
 
       - name: Live trading stays blocked
         env:
           PYTHONDONTWRITEBYTECODE: "1"
+          BTC_TREND_NO_ISSUE: "1"
         run: |
           set +e
           python3 bot.py --live > /tmp/live.txt 2>&1
@@ -75,3 +76,9 @@ jobs:
             exit 1
           fi
           echo "stale watchdog fails (exit 2)"
+
+      - name: Artificial stale bar exits 2 and leaves state alone
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          BTC_TREND_NO_ISSUE: "1"
+        run: python3 .github/alert-test/run_fire_test.py --stale-only
