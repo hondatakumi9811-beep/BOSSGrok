@@ -15,6 +15,19 @@ Discord の Webhook は未設定。失敗と STALE は GitHub Actions 上でラ�
 - Issue を閉じた実行: https://github.com/hondatakumi9811-beep/BOSSGrok/actions/runs/47974742829
 - `bot.py --live` は終了コード 3 のまま。売買ロジックは変えていない。
 
+## 2026-12-08 担当付きの発火テスト
+
+P3発火テスト: 成功
+
+Issue だけでは Gmail に届かなかったため、`alert` の Issue を作るときに `hondatakumi9811-beep` を担当にするようにした。担当イベントをルーチン「BOSSGrokアラートを人に届ける」がメールする。
+
+- TEST Issue: https://github.com/hondatakumi9811-beep/BOSSGrok/issues/4
+- 作成: 2026-12-08 03:20:30 UTC。担当: hondatakumi9811-beep。
+- クローズ: 2026-12-08 03:22:31 UTC（作成から約2分。リスナーが拾う時間を空けた）。
+- 実行: https://github.com/hondatakumi9811-beep/BOSSGrok/actions/runs/47978024705
+- 同じ実行の人工 STALE Issue: https://github.com/hondatakumi9811-beep/BOSSGrok/issues/5 （閉じた。市場データの異常ではない）
+- 本番の `state/halt.json` はまだ無い。
+
 ## 停止フラグの再開手順
 
 まだ本番の `state/halt.json` は無い。フラグが付いたあとに再開するときは、次を一つのコミットで行う。
