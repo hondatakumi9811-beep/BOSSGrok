@@ -14,6 +14,7 @@ from pathlib import Path
 
 from strategy import composite, target_from_avg, DEFAULT_LOOKBACKS
 from notify import alert, ping_healthcheck
+from halt import assess_stops, load_halt, note_failure, note_success, set_halt
 
 HOME = Path(os.environ.get("BTC_TREND_HOME", Path(__file__).parent))
 STATE = HOME / "state" / "paper_state.json"
@@ -135,6 +136,29 @@ def log_decision(rec):
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
+def equity_history(today_bar, equity, bh):
+    """SKIP を除いた日次評価。S4 は 365 点未満では不成立。"""
+    pts = []
+    seen = set()
+    path = LOGDIR / "decisions.jsonl"
+    if path.exists():
+        for ln in path.read_text().splitlines():
+            if not ln.strip():
+                continue
+            r = json.loads(ln)
+            bar = r.get("bar_utc")
+            if not bar or bar in seen or str(r.get("action", "")).startswith("SKIP"):
+                continue
+            if r.get("equity_jpy") is None:
+                continue
+            seen.add(bar)
+            pts.append((bar, float(r["equity_jpy"]), float(r.get("bh_equity_jpy") or r["equity_jpy"])))
+    if today_bar not in seen:
+        pts.append((today_bar, float(equity), float(bh)))
+    pts.sort()
+    return [(e, b) for _, e, b in pts]
+
+
 def market_prices(fallback_close):
     """成行想定の価格。ticker(最良売/買気配)を使い、取れなければ直近終値で代用(警告)。"""
     try:
@@ -196,6 +220,34 @@ def run(args):
         mark_ok(started, latest_date, st, bid)
         return 0
 
+    halt = load_halt()
+    fresh_halt = None
+    if not halt and not args.check:
+        peak = max(float(st.get("peak_equity_jpy") or 0.0), float(equity))
+        st["peak_equity_jpy"] = peak
+        fresh_halt = assess_stops(
+            equity=equity, peak=peak, paper_target=target, paper_subs=sub_now,
+            close=close, high=high, low=low, mode=args.signal, is_live=False,
+            history=equity_history(latest_date, equity, bh_equity),
+        )
+        if fresh_halt:
+            halt = set_halt(*fresh_halt)
+    if halt:
+        rec["action"] = f"HALT({halt['condition']}): 売買せず"
+        rec["order"] = None
+        rec["halt"] = {k: halt[k] for k in ("condition", "reason", "triggered_at")}
+        print(json.dumps(rec, ensure_ascii=False, indent=2))
+        if args.check:
+            return 0
+        st["last_bar"] = latest_date
+        log_decision(rec)
+        save_state(st)
+        mark_ok(started, latest_date, st, bid)
+        alert("ERROR", f"停止中 {halt['condition']}", halt.get("reason", ""), kind="halt", bar=latest_date)
+        if fresh_halt and halt["condition"] == "S3":
+            return 4
+        return 0
+
     action = "HOLD"; order = None
     diff_w = target - weight
     if abs(diff_w) >= BAND:
@@ -241,7 +293,17 @@ def mark_ok(started, latest_date, st, px):
     LAST_OK.parent.mkdir(parents=True, exist_ok=True)
     LAST_OK.write_text(json.dumps(dict(finished_utc=dt.datetime.now(dt.timezone.utc).isoformat(), bar=latest_date,
                                        position="LONG" if st["btc"] > 0 else "CASH"), ensure_ascii=False))
+    note_success()
     ping_healthcheck(True)
+
+
+def failure_day(args):
+    if getattr(args, "now", None):
+        now = dt.datetime.fromisoformat(args.now)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=dt.timezone.utc)
+        return now.date()
+    return dt.datetime.now(dt.timezone.utc).date()
 
 
 def main():
@@ -259,12 +321,20 @@ def main():
     try:
         return run(args)
     except DataError as e:
-        alert("ERROR", "データ異常（古い/欠損）: 売買せず終了", str(e))
+        note_failure(failure_day(args))
+        halt = load_halt()
+        msg = str(e) if not halt else f"{e} / 停止 {halt['condition']}: {halt['reason']}"
+        alert("ERROR", "データ異常（古い/欠損）: 売買せず終了", msg, kind="stale")
         ping_healthcheck(False)
         return 2
     except Exception as e:  # noqa
         import traceback
-        alert("ERROR", "bot実行失敗", f"{type(e).__name__}: {e}\n{traceback.format_exc()[-800:]}")
+        note_failure(failure_day(args))
+        halt = load_halt()
+        detail = f"{type(e).__name__}: {e}\n{traceback.format_exc()[-800:]}"
+        if halt:
+            detail += f"\n停止 {halt['condition']}: {halt['reason']}"
+        alert("ERROR", "bot実行失敗", detail, kind="failure")
         ping_healthcheck(False)
         return 1
 

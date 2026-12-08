@@ -6,6 +6,7 @@
 
 --stale-only: Issue を作らず、STALE が終了コード 2 になることだけ見る（CI 用）。
 """
+import datetime as dt
 import hashlib, os, subprocess, sys, time
 from pathlib import Path
 
@@ -25,6 +26,8 @@ def _snapshot():
         _digest(ROOT / "state" / "paper_state.json"),
         _digest(ROOT / "state" / "last_ok.json"),
         _digest(ROOT / "logs" / "decisions.jsonl"),
+        _digest(ROOT / "state" / "halt.json"),
+        _digest(ROOT / "state" / "failure_streak.json"),
     )
 
 
@@ -137,12 +140,22 @@ def main():
         )
         test_issue = _wait_issue(TEST_TITLE)
         print("TEST_ISSUE_URL=" + test_issue["html_url"])
+        logins = [a.get("login") for a in test_issue.get("assignees") or []]
+        if "hondatakumi9811-beep" not in logins:
+            raise SystemExit(f"TEST issue is not assigned to hondatakumi9811-beep: {logins}")
+        print("TEST_ASSIGNEE=hondatakumi9811-beep")
+        created = dt.datetime.fromisoformat(test_issue["created_at"].replace("Z", "+00:00"))
     home = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "p3-stale-home"
     _run_stale(home, github=not stale_only)
     if not stale_only:
         stale_issue = _wait_issue(STALE_TITLE)
         print("STALE_ISSUE_URL=" + stale_issue["html_url"])
-        _close_issue(test_issue, "P3 の発火テストで作られた Issue。本番障害ではない。通知経路が動いたことを確認したので閉じる。")
+        deadline = created + dt.timedelta(seconds=120)
+        remain = (deadline - dt.datetime.now(dt.timezone.utc)).total_seconds()
+        if remain > 0:
+            print(f"waiting {remain:.0f}s so the assignment listener can deliver")
+            time.sleep(remain)
+        _close_issue(test_issue, "P3 の発火テストで作られた Issue。本番障害ではない。担当へのアサインから約2分後に閉じる。")
         _close_issue(stale_issue, "P3 の発火テストで、人工的に古い足を渡して STALE（終了コード 2）を確認したときの Issue。市場データの異常ではない。本番の state は変更していない。")
     after = _snapshot()
     if before != after:

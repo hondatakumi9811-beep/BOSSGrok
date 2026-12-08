@@ -11,6 +11,11 @@ from urllib.parse import urlencode
 
 LOGDIR = Path(os.environ.get("BTC_TREND_HOME", Path(__file__).parent)) / "logs"
 _ISSUE_LEVELS = {"ERROR", "CRITICAL"}
+ALERT_ASSIGNEE = "hondatakumi9811-beep"
+
+
+def _api() -> str:
+    return os.environ.get("GITHUB_API", "https://api.github.com").rstrip("/")
 
 
 def _now():
@@ -33,6 +38,29 @@ def _log_warn(text: str) -> None:
     with open(LOGDIR / "alerts.log", "a") as f:
         f.write(line + "\n")
     print(line)
+
+
+def _kind(level: str, title: str, kind: str | None) -> str:
+    if kind:
+        return kind
+    if title.startswith("TEST"):
+        return "test"
+    if "STALE" in title or "データ異常" in title:
+        return "stale"
+    if "デッドマン" in title or "watchdog" in title.lower():
+        return "watchdog"
+    if "停止" in title or "halt" in title.lower():
+        return "halt"
+    return "failure"
+
+
+def _run_url() -> str:
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    if repo and run_id:
+        return f"{server}/{repo}/actions/runs/{run_id}"
+    return ""
 
 
 def _gh(method: str, url: str, token: str, payload=None):
@@ -85,8 +113,20 @@ def _issue_body(level: str, title: str, message: str) -> str:
     return "\n".join(lines)
 
 
+def _assignee_logins(item) -> list:
+    return [a.get("login") for a in (item.get("assignees") or []) if a.get("login")]
+
+
+def _pulse_assignee(token: str, repo: str, number: int, already: bool) -> None:
+    """既に担当が付いているときは外して付け直し、issue-assigned を再度発火させる。"""
+    url = f"{_api()}/repos/{repo}/issues/{number}/assignees"
+    if already:
+        _gh("DELETE", url, token, {"assignees": [ALERT_ASSIGNEE]})
+    _gh("POST", url, token, {"assignees": [ALERT_ASSIGNEE]})
+
+
 def _ensure_alert_label(token: str, repo: str) -> None:
-    base = f"https://api.github.com/repos/{repo}/labels"
+    base = f"{_api()}/repos/{repo}/labels"
     try:
         _gh("GET", f"{base}/alert", token)
     except RuntimeError as e:
@@ -104,7 +144,7 @@ def _upsert_alert_issue(token: str, repo: str, level: str, title: str, message: 
     want = _issue_title(level, title)
     body = _issue_body(level, title, message)
     qs = urlencode({"state": "open", "labels": "alert", "per_page": "100"})
-    found = _gh("GET", f"https://api.github.com/repos/{repo}/issues?{qs}", token)
+    found = _gh("GET", f"{_api()}/repos/{repo}/issues?{qs}", token)
     match = None
     for item in found if isinstance(found, list) else []:
         if "pull_request" in item:
@@ -114,14 +154,19 @@ def _upsert_alert_issue(token: str, repo: str, level: str, title: str, message: 
             break
     if match:
         _gh("POST", match["comments_url"], token, {"body": body})
-        print(f"GitHub issue updated: {match.get('html_url')}")
+        already = ALERT_ASSIGNEE in _assignee_logins(match)
+        _pulse_assignee(token, repo, match["number"], already)
+        print(f"GitHub issue updated: {match.get('html_url')} assignee={ALERT_ASSIGNEE}")
         return
-    created = _gh("POST", f"https://api.github.com/repos/{repo}/issues", token, {
+    created = _gh("POST", f"{_api()}/repos/{repo}/issues", token, {
         "title": want,
         "body": body,
         "labels": ["alert"],
+        "assignees": [ALERT_ASSIGNEE],
     })
-    print(f"GitHub issue created: {created.get('html_url')}")
+    if ALERT_ASSIGNEE not in _assignee_logins(created) and created.get("number"):
+        _pulse_assignee(token, repo, created["number"], already=False)
+    print(f"GitHub issue created: {created.get('html_url')} assignee={ALERT_ASSIGNEE}")
 
 
 def _actions_issue(level: str, title: str, message: str) -> None:
@@ -144,8 +189,8 @@ def _actions_issue(level: str, title: str, message: str) -> None:
         _log_warn(f"GitHub issue通知失敗: {e}")
 
 
-def alert(level: str, title: str, message: str = "") -> None:
-    """level: INFO / WARN / ERROR / CRITICAL"""
+def alert(level: str, title: str, message: str = "", *, kind: str | None = None, bar: str | None = None) -> None:
+    """level: INFO / WARN / ERROR / CRITICAL。kind と bar は Webhook の JSON に載る。"""
     LOGDIR.mkdir(parents=True, exist_ok=True)
     line = _redact(f"[{_now()}] [{level}] {title} :: {message}")
     with open(LOGDIR / "alerts.log", "a") as f:
@@ -154,8 +199,18 @@ def alert(level: str, title: str, message: str = "") -> None:
     url = os.environ.get("ALERT_WEBHOOK_URL", "").strip()
     if url and level != "INFO":
         text = _redact(f"**[{level}] btc-trend: {title}**\n{message}")[:1900]
+        payload = {
+            "level": level,
+            "kind": _kind(level, title, kind),
+            "bar": bar,
+            "message": _redact(message or title),
+            "run_url": _run_url(),
+            "repo": os.environ.get("GITHUB_REPOSITORY", ""),
+            "content": text,
+            "text": text,
+        }
         try:
-            req = urllib.request.Request(url, data=json.dumps({"content": text, "text": text}).encode(),
+            req = urllib.request.Request(url, data=json.dumps(payload).encode(),
                                          headers={"Content-Type": "application/json", "User-Agent": "btc-trend/1.0"})
             urllib.request.urlopen(req, timeout=15).read()
         except Exception as e:  # noqa

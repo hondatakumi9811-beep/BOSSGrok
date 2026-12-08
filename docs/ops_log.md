@@ -14,3 +14,12 @@ Discord の Webhook は未設定。失敗と STALE は GitHub Actions 上でラ�
 - Issue を作成した実行: https://github.com/hondatakumi9811-beep/BOSSGrok/actions/runs/47974595604
 - Issue を閉じた実行: https://github.com/hondatakumi9811-beep/BOSSGrok/actions/runs/47974742829
 - `bot.py --live` は終了コード 3 のまま。売買ロジックは変えていない。
+
+## 停止フラグの再開手順
+
+まだ本番の `state/halt.json` は無い。フラグが付いたあとに再開するときは、次を一つのコミットで行う。
+
+- S3 または S1: `state/halt.json` と `state/failure_streak.json` を削除し、このファイルに理由を書く。
+- S2 / S4 / S5: v1 では再開しない。再開するなら v2。
+
+数値の変更はこの手順では行わない。

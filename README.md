@@ -30,6 +30,7 @@ bitbank現物 BTC/JPY を、日足のドンチャン・ブレイクアウト合�
 | `docs/stop_conditions_notes.md` | S1〜S5 の解釈メモ（v1 は変えない） |
 | `docs/live_execution_design.md` | 実弾の実行場所の DRAFT |
 | `docs/ops_log.md` | 発火テストなどの運用記録 |
+| `docs/alert_routing.md` | アラートを人に届ける経路 |
 | `reports/weekly/` | 週次報告の本文 |
 | `state/paper_state.json` | ペーパー口座（現金・BTC・売買履歴） |
 | `logs/decisions.jsonl`, `logs/alerts.log`, `logs/cron.log` | 判定ログ／アラート／手元 cron の出力 |
@@ -52,7 +53,8 @@ python3 bot.py               # ドライラン（ペーパー口座を更新。�
 
 ## 通知
 - 常に `logs/alerts.log` に追記。`ALERT_WEBHOOK_URL` を設定すると Discord / Slack 互換 Webhook にも送信（WARN以上）。未設定でも動く。
-- GitHub Actions 上の失敗とデータ異常（ERROR / CRITICAL）は、追加の秘密なしでラベル `alert` の Issue を作る。同じ標題が open ならコメントで更新する。新規 Issue はリポジトリ所有者にメールされる。意図的な `--live` 拒否は Issue にしない。
+- GitHub Actions 上の失敗とデータ異常（ERROR / CRITICAL）は、追加の秘密なしでラベル `alert` の Issue を作り、`hondatakumi9811-beep` を担当にする。届け方は `docs/alert_routing.md`。意図的な `--live` 拒否は Issue にしない。
+- `state/halt.json` があるあいだはペーパーも注文しない。消し方は `docs/stop_conditions_notes.md`。
 - 必ず通知するもの: **実行失敗**、**データが古い/欠損**、**デッドマンスイッチ（止まったままBTCを持ち続ける事故の検知）**。
 - デッドマンスイッチは2段構え: (1) `watchdog.py`（箱の中、30時間超で警告）、(2) `HEALTHCHECK_URL`（healthchecks.io等の外部サービス。pingが途絶えると外から通知。箱ごと止まっても気づける）。
 

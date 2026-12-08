@@ -6,6 +6,7 @@
 """
 import datetime as dt
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -36,6 +37,99 @@ def _yen(n) -> str:
     if n is None:
         return ""
     return f"{int(round(float(n))):,}"
+
+
+def _parse_jst(text: str) -> dt.datetime:
+    naive = dt.datetime.strptime(text.replace(" JST", ""), "%Y-%m-%d %H:%M:%S")
+    return naive.replace(tzinfo=dt.timezone(dt.timedelta(hours=9))).astimezone(dt.timezone.utc)
+
+
+def scheduled_at(bar: str) -> dt.datetime:
+    """その足が確定した翌日 00:10 UTC。リトライの 00:40 ではなく、基準は 00:10。"""
+    day = dt.date.fromisoformat(bar) + dt.timedelta(days=1)
+    return dt.datetime(day.year, day.month, day.day, 0, 10, tzinfo=dt.timezone.utc)
+
+
+def delay_minutes(run_utc: dt.datetime, bar: str) -> float:
+    return (run_utc - scheduled_at(bar)).total_seconds() / 60.0
+
+
+def median(values):
+    ys = sorted(values)
+    n = len(ys)
+    if n == 0:
+        return None
+    if n % 2:
+        return ys[n // 2]
+    return (ys[n // 2 - 1] + ys[n // 2]) / 2.0
+
+
+def _paper_run_starts():
+    """日次ワークフローの開始時刻。トークンが無ければ gh、それも無ければ空。"""
+    repo = os.environ.get("GITHUB_REPOSITORY", "hondatakumi9811-beep/BOSSGrok")
+    path = f"/repos/{repo}/actions/workflows/paper-trade.yml/runs?per_page=100&status=completed"
+    data = None
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if token:
+        try:
+            import urllib.request
+            req = urllib.request.Request(
+                "https://api.github.com" + path,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": "btc-trend-weekly/1.0",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=20) as r:
+                data = json.load(r)
+        except Exception:
+            data = None
+    if data is None:
+        import subprocess
+        proc = subprocess.run(["gh", "api", path], capture_output=True, text=True)
+        if proc.returncode == 0 and proc.stdout.strip():
+            data = json.loads(proc.stdout)
+    starts = []
+    for run in (data or {}).get("workflow_runs") or []:
+        if run.get("event") not in (None, "schedule", "workflow_dispatch"):
+            continue
+        raw = run.get("run_started_at") or run.get("created_at")
+        if not raw:
+            continue
+        starts.append(dt.datetime.fromisoformat(raw.replace("Z", "+00:00")))
+    return starts
+
+
+def _choose_start(rec, starts):
+    logged = _parse_jst(rec["run_jst"])
+    best = None
+    best_gap = None
+    for started in starts:
+        gap = abs((started - logged).total_seconds())
+        if best_gap is None or gap < best_gap:
+            best, best_gap = started, gap
+    if best is not None and best_gap is not None and best_gap <= 600:
+        return best, "actions"
+    return logged, "log"
+
+
+def _public_closes(bars):
+    """bot とは別の取得。公開ローソク足の終値だけ。"""
+    import urllib.request
+    years = sorted({int(b[:4]) for b in bars})
+    out = {}
+    for year in years:
+        req = urllib.request.Request(
+            f"https://public.bitbank.cc/btc_jpy/candlestick/1day/{year}",
+            headers={"User-Agent": "btc-trend-weekly/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=20) as r:
+            payload = json.load(r)
+        for _o, _h, _l, close, _v, ts in payload["data"]["candlestick"][0]["ohlcv"]:
+            day = dt.datetime.fromtimestamp(int(ts) / 1000, dt.timezone.utc).strftime("%Y-%m-%d")
+            out[day] = float(close)
+    return out
 
 
 def _week_of(day: dt.date):
@@ -131,10 +225,12 @@ def _p3_confirmed() -> bool:
     return "P3発火テスト: 成功" in path.read_text()
 
 
-def build():
+def build(as_of: dt.date | None = None):
     records = _load_jsonl(ROOT / "logs" / "decisions.jsonl")
     if not records:
         raise SystemExit("logs/decisions.jsonl が空")
+    if as_of is not None:
+        records = [r for r in records if r.get("bar_utc") and r["bar_utc"] <= as_of.isoformat()]
     bars = sorted({r["bar_utc"] for r in records if r.get("bar_utc")})
     latest = dt.date.fromisoformat(bars[-1])
     year, week, monday, sunday = _week_of(latest)
@@ -227,6 +323,71 @@ def build():
         diff = "" if eq is None or bh is None else _yen(float(eq) - float(bh))
         A(f"| {bar} | {_yen(eq)} | {_yen(bh)} | {diff} |")
     A("")
+    A("## 実行の遅れ")
+    A("")
+    A("遅れは、実行開始からその足の予定時刻（確定翌日の 00:10 UTC）を引いた分。SKIP も同じ 00:10 を基準にする（リトライ予定の 00:40 より 30 分早く数える）。Actions の run 開始がログの時刻と 10 分以内ならそれを使い、無ければログの `run_jst`。")
+    A("")
+    starts = _paper_run_starts()
+    delays = []
+    A("| 足 | 実行 (UTC) | 出典 | 遅れ (分) | 確定からの経過 (分) | 次の確定までの余裕 (分) |")
+    A("|---|---|---|---|---|---|")
+    for r in week_records:
+        bar = r.get("bar_utc")
+        if not bar or not r.get("run_jst"):
+            continue
+        run_utc, source = _choose_start(r, starts)
+        late = delay_minutes(run_utc, bar)
+        close_at = scheduled_at(bar) - dt.timedelta(minutes=10)
+        age = (run_utc - close_at).total_seconds() / 60.0
+        slack = ((close_at + dt.timedelta(days=1)) - run_utc).total_seconds() / 60.0
+        delays.append(late)
+        A(f"| {bar} {r.get('action')} | {run_utc.strftime('%Y-%m-%d %H:%M')} | {source} | {late:.1f} | {age:.1f} | {slack:.1f} |")
+    A("")
+    if delays:
+        over_2h = sum(1 for x in delays if x > 120)
+        over_12h = sum(1 for x in delays if x > 720)
+        A(f"- 件数: {len(delays)}　最大: {max(delays):.1f} 分　中央値: {median(delays):.1f} 分")
+        A(f"- 2時間超: {over_2h} 件　12時間超: {over_12h} 件")
+    else:
+        A("この週に時刻のある判定行はない。")
+    A("")
+    A("鮮度の余裕は、その実行から次の 00:00 UTC（次の足の確定）までの分数。ここを過ぎて新しい足が取れないと STALE になる。")
+    A("")
+    A("## 終値の乖離")
+    A("")
+    A("ログの終値と、週次スクリプトが bitbank 公開ローソク足を取り直した終値。絶対差と、取り直し終値に対する %。0.1% を超えたら要確認。")
+    A("")
+    try:
+        public = _public_closes([r["bar_utc"] for r in week_records if r.get("bar_utc")])
+        pub_err = None
+    except Exception as e:  # noqa
+        public = {}
+        pub_err = f"{type(e).__name__}: {e}"
+    flagged = []
+    if public:
+        A("| 足 | ログ終値 | 再取得終値 | 絶対差 | % | |")
+        A("|---|---|---|---|---|---|")
+        seen_px = set()
+        for r in week_records:
+            bar = r.get("bar_utc")
+            if not bar or bar in seen_px or r.get("close") is None:
+                continue
+            seen_px.add(bar)
+            api = public.get(bar)
+            if api is None:
+                A(f"| {bar} | {_yen(r.get('close'))} |  |  |  | 未取得 |")
+                continue
+            diff = abs(float(r["close"]) - api)
+            pct = diff / api * 100 if api else 0
+            mark = "要確認" if pct > 0.1 else ""
+            if mark:
+                flagged.append(bar)
+            A(f"| {bar} | {_yen(r.get('close'))} | {_yen(api)} | {_yen(diff)} | {pct:.4f}% | {mark} |")
+        A("")
+        A("0.1% 超: " + ("なし" if not flagged else ", ".join(flagged)))
+    else:
+        A("公開ローソク足を取り直せなかった。" + (f" ({pub_err})" if pub_err else ""))
+    A("")
     A("## 欠落と重複")
     A("")
     A(f"- 評価開始 {EVAL_START.isoformat()} から最新足 {latest.isoformat()} まで、判定行が無い日: " + ("なし" if not missing else ", ".join(missing)))
@@ -294,4 +455,7 @@ def build():
 
 
 if __name__ == "__main__":
-    sys.exit(build())
+    as_of = None
+    if len(sys.argv) == 3 and sys.argv[1] == "--as-of":
+        as_of = dt.date.fromisoformat(sys.argv[2])
+    sys.exit(build(as_of))

@@ -99,11 +99,10 @@ jobs:
         env:
           BOT_CODE: ${{ steps.bot.outputs.code }}
         run: |
-          echo "::error::bot.py exited ${BOT_CODE} (0=ok, 1=error, 2=stale/bad data, 3=live refused)"
-          # Exits 1, 2, and 3 already call notify.alert inside bot.py, which posts
-          # to ALERT_WEBHOOK_URL when that secret is set. Any other nonzero exit
-          # died before that, so post once from here.
-          if [ "${BOT_CODE}" != "1" ] && [ "${BOT_CODE}" != "2" ] && [ "${BOT_CODE}" != "3" ]; then
+          echo "::error::bot.py exited ${BOT_CODE} (0=ok, 1=error, 2=stale/bad data, 3=live refused, 4=halted on signal mismatch)"
+          # Exits 1, 2, 3, and 4 already call notify.alert inside bot.py.
+          # Any other nonzero exit died before that, so post once from here.
+          if [ "${BOT_CODE}" != "1" ] && [ "${BOT_CODE}" != "2" ] && [ "${BOT_CODE}" != "3" ] && [ "${BOT_CODE}" != "4" ]; then
             python3 -c 'import os; from notify import alert; alert("ERROR", "botが異常終了", "exit=%s" % os.environ.get("BOT_CODE", ""))' || true
           fi
           exit 1

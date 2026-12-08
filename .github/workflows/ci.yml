@@ -28,7 +28,7 @@ jobs:
       - name: Syntax check
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python3 -m py_compile bot.py strategy.py notify.py watchdog.py fetch_data.py backtest.py weekly_report.py .github/alert-test/make_stale_bars.py .github/alert-test/run_fire_test.py
+        run: python3 -m py_compile bot.py strategy.py notify.py watchdog.py fetch_data.py backtest.py weekly_report.py halt.py .github/alert-test/make_stale_bars.py .github/alert-test/run_fire_test.py tests/test_halt.py tests/test_notify_assign.py tests/test_weekly_metrics.py
 
       - name: Live trading stays blocked
         env:
@@ -82,3 +82,12 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
           BTC_TREND_NO_ISSUE: "1"
         run: python3 .github/alert-test/run_fire_test.py --stale-only
+
+      - name: Halt and alert-routing tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          BTC_TREND_NO_ISSUE: "1"
+        run: |
+          python3 tests/test_halt.py
+          python3 tests/test_notify_assign.py
+          python3 tests/test_weekly_metrics.py
