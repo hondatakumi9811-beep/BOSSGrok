@@ -14,7 +14,7 @@ from pathlib import Path
 
 from strategy import composite, target_from_avg, DEFAULT_LOOKBACKS
 from notify import alert, ping_healthcheck
-from halt import assess_stops, load_halt, note_failure, note_success, set_halt
+from halt import LIQUIDATING_CONDITIONS, assess_stops, load_halt, note_failure, note_success, set_halt
 
 HOME = Path(os.environ.get("BTC_TREND_HOME", Path(__file__).parent))
 STATE = HOME / "state" / "paper_state.json"
@@ -201,6 +201,39 @@ def equity_history(today_bar, equity, bh):
     return [(e, b) for _, e, b in pts]
 
 
+def submit_live_market_sell(order) -> bool:
+    """実弾の成行売り。フェーズ1では未実装なので失敗を返す。リトライしない。
+
+    --live は run() の入口で終了コード 3 になり、通常はここまで来ない。
+    フェーズ2で発注を足すときも、この関数が売りを出してから halt.json を書く。
+    """
+    del order
+    return False
+
+
+def liquidate_for_halt(st, bid, condition: str, is_live: bool):
+    """全量を現金にする。ペーパーは通常の手仕舞いと同じ bid×(1-0.001)、手数料 0.10%。
+
+    戻り値は (order or None, failed)。現金なら order は None。失敗しても繰り返さない。
+    S3 からは呼ばない。
+    """
+    if condition not in LIQUIDATING_CONDITIONS:
+        raise ValueError(condition)
+    if st["btc"] < MIN_LOT - 1e-12:
+        return None, False
+    qty = st["btc"]
+    px = bid * (1 - SLIP)
+    proceeds = qty * px * (1 - FEE)
+    order = dict(side="SELL", qty=round(qty, 8), price=round(px), fee_jpy=round(qty * px * FEE),
+                 jpy=round(proceeds), reason=f"HALT_LIQUIDATE_{condition}", halt_condition=condition)
+    if is_live:
+        if not submit_live_market_sell(order):
+            return order, True
+    st["cash_jpy"] += proceeds
+    st["btc"] = 0.0
+    return order, False
+
+
 def market_prices(fallback_close):
     """成行想定の価格。ticker(最良売/買気配)を使い、取れなければ直近終値で代用(警告)。"""
     try:
@@ -284,14 +317,44 @@ def run(args):
                 mode=args.signal, is_live=False,
                 history=equity_history(day, equity, bh_equity),
             )
-            if fresh_halt:
-                halt = set_halt(*fresh_halt)
-                if halt["condition"] == "S3":
-                    saw_fresh_s3 = True
+        if fresh_halt:
+            cid, why = fresh_halt
+            order = None
+            failed = False
+            # S5>S2>S3>S4>S1。S3 が勝ったときは売らない（価格が信用できない）。
+            # それ以外が勝ったときは、シグナルがロングでも先に全量を売る。
+            if cid in LIQUIDATING_CONDITIONS:
+                order, failed = liquidate_for_halt(st, bid, cid, is_live=False)
+                if failed:
+                    alert("ERROR", f"停止の手仕舞い失敗 {cid}", why, kind="halt", bar=day)
+            if cid == "S3":
+                saw_fresh_s3 = True
+            halt = set_halt(cid, why, liquidation_failed=failed)
+            if order and not failed:
+                rec["action"] = f"HALT_LIQUIDATE_{cid}"
+                rec["order"] = order
+                st["trades"].append(dict(rec_time=now_jst_str(), bar=day, **order))
+            else:
+                rec["action"] = f"HALT({cid}): 売買せず"
+                rec["order"] = None
+                if failed:
+                    rec["liquidation_failed"] = True
+            rec["halt"] = {k: halt[k] for k in ("condition", "reason", "triggered_at") if k in halt}
+            if halt.get("liquidation_failed"):
+                rec["halt"]["liquidation_failed"] = True
+            rec["paper_after"] = dict(cash_jpy=round(st["cash_jpy"]), btc=st["btc"],
+                                      equity_jpy=round(st["cash_jpy"] + st["btc"] * bid))
+            print(json.dumps(rec, ensure_ascii=False, indent=2))
+            st["last_bar"] = day
+            log_decision(rec)
+            save_state(st)
+            alert("ERROR", f"停止中 {cid}", why, kind="halt", bar=day)
+            continue
         if halt:
+            # 既に止まっている回は売買しない（手仕舞いもしない）。
             rec["action"] = f"HALT({halt['condition']}): 売買せず"
             rec["order"] = None
-            rec["halt"] = {k: halt[k] for k in ("condition", "reason", "triggered_at")}
+            rec["halt"] = {k: halt[k] for k in ("condition", "reason", "triggered_at") if k in halt}
             print(json.dumps(rec, ensure_ascii=False, indent=2))
             if not args.check:
                 st["last_bar"] = day

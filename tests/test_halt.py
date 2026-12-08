@@ -161,6 +161,108 @@ def test_live_still_blocked():
     print("test_live_still_blocked ok")
 
 
+def test_liquidate_s1_s2_s4_s5_credits_cash():
+    from bot import liquidate_for_halt
+    for cid in ("S1", "S2", "S4", "S5"):
+        st = {"cash_jpy": 0.0, "btc": 0.01}
+        order, failed = liquidate_for_halt(st, 100.0, cid, is_live=False)
+        assert failed is False
+        assert st["btc"] == 0.0
+        assert st["cash_jpy"] > 0
+        assert order["reason"] == f"HALT_LIQUIDATE_{cid}"
+        assert order["halt_condition"] == cid
+        assert order["side"] == "SELL"
+        assert order["price"] == round(100.0 * 0.999)
+    print("test_liquidate_s1_s2_s4_s5_credits_cash ok")
+
+
+def test_s3_does_not_liquidate():
+    from halt import LIQUIDATING_CONDITIONS
+    assert "S3" not in LIQUIDATING_CONDITIONS
+    for cid in ("S1", "S2", "S4", "S5"):
+        assert cid in LIQUIDATING_CONDITIONS
+    print("test_s3_does_not_liquidate ok")
+
+
+def test_already_cash_just_halts():
+    from bot import liquidate_for_halt
+    st = {"cash_jpy": 1_000_000.0, "btc": 0.0}
+    order, failed = liquidate_for_halt(st, 100.0, "S1", is_live=False)
+    assert order is None and failed is False
+    assert st["cash_jpy"] == 1_000_000.0 and st["btc"] == 0.0
+    print("test_already_cash_just_halts ok")
+
+
+def test_live_sell_failure_does_not_retry():
+    from bot import liquidate_for_halt, submit_live_market_sell
+    st = {"cash_jpy": 0.0, "btc": 0.01}
+    calls = {"n": 0}
+    real = submit_live_market_sell
+    def once(order):
+        calls["n"] += 1
+        return False
+    import bot
+    bot.submit_live_market_sell = once
+    try:
+        order, failed = bot.liquidate_for_halt(st, 100.0, "S5", is_live=True)
+    finally:
+        bot.submit_live_market_sell = real
+    assert calls["n"] == 1
+    assert failed is True
+    assert st["btc"] == 0.01
+    assert order["reason"] == "HALT_LIQUIDATE_S5"
+    print("test_live_sell_failure_does_not_retry ok")
+
+
+def test_s1_liquidates_even_if_long():
+    """バックフィル足は翌始値が既知。シグナルはロングでも S1 で全量を売る。"""
+    home = Path(tempfile.mkdtemp(prefix="halt-s1-"))
+    now = dt.datetime(2026, 8, 10, 12, 0, tzinfo=dt.timezone.utc)
+    ms = int(now.timestamp() * 1000)
+    end = (ms // DAY) * DAY - DAY
+    bars = []
+    for i in range(140):
+        ts = end - (139 - i) * DAY
+        px = 100.0
+        bars.append({"ts": ts, "o": px, "h": px * 1.01, "l": px * 0.99, "c": px, "v": 1.0})
+    bars[-2]["c"] = 150.0
+    bars[-2]["h"] = 150.0
+    bars[-2]["l"] = 99.0
+    bars[-1]["o"] = 150.0
+    bars[-1]["c"] = 150.0
+    bars[-1]["h"] = 151.0
+    bars[-1]["l"] = 140.0
+    (home / "bars.json").write_text(json.dumps(bars))
+    # 08-08 の評価は翌始値 150。btc 0.01 → equity 1.5。dd=-40% になるピーク。
+    (home / "state").mkdir()
+    (home / "state" / "paper_state.json").write_text(json.dumps({
+        "initial_jpy": 1_000_000, "cash_jpy": 0.0, "btc": 0.01,
+        "last_bar": "2026-08-07", "trades": [], "created": "2026-08-01 00:00:00 JST",
+        "peak_equity_jpy": 1.5 / 0.60,
+        "benchmark": {"start_bar": "2026-08-01", "start_close": 100.0, "initial_jpy": 1_000_000.0},
+    }))
+    proc = _run_bot(home, ["--dry-run", "--data-file", str(home / "bars.json"), "--now", now.isoformat()])
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    rows = [json.loads(ln) for ln in (home / "logs" / "decisions.jsonl").read_text().splitlines()]
+    assert rows[0]["action"] == "HALT_LIQUIDATE_S1", rows[0]["action"]
+    assert rows[0]["target_weight"] == 1.0
+    assert rows[0]["order"]["reason"] == "HALT_LIQUIDATE_S1"
+    assert rows[0]["order"]["price"] == round(150.0 * 0.999)
+    st = json.loads((home / "state" / "paper_state.json").read_text())
+    assert st["btc"] == 0.0
+    assert st["cash_jpy"] > 0
+    halt = json.loads((home / "state" / "halt.json").read_text())
+    assert halt["condition"] == "S1"
+    assert rows[1]["action"].startswith("HALT(S1)")
+    assert "BUY" not in rows[1]["action"]
+    # 次の実行は売買しない。
+    proc2 = _run_bot(home, ["--dry-run", "--data-file", str(home / "bars.json"), "--now", now.isoformat()])
+    assert proc2.returncode == 0, proc2.stderr + proc2.stdout
+    st2 = json.loads((home / "state" / "paper_state.json").read_text())
+    assert st2["btc"] == 0.0 and st2["cash_jpy"] == st["cash_jpy"]
+    print("test_s1_liquidates_even_if_long ok")
+
+
 def test_real_state_untouched():
     real = ROOT / "state" / "halt.json"
     assert not real.exists()
@@ -171,6 +273,11 @@ if __name__ == "__main__":
     test_priority_and_thresholds()
     test_consecutive_failures_and_blocked_trade()
     test_mismatch_sets_halt_and_blocks()
+    test_liquidate_s1_s2_s4_s5_credits_cash()
+    test_s3_does_not_liquidate()
+    test_already_cash_just_halts()
+    test_live_sell_failure_does_not_retry()
+    test_s1_liquidates_even_if_long()
     test_live_still_blocked()
     test_real_state_untouched()
     print("ALL_HALT_TESTS_OK")

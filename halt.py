@@ -17,6 +17,10 @@ S5_FLOOR_JPY = 10_000   # 実弾2万円の -50%
 S4_DAYS = 365
 # 先頭が最優先。終了 > 戦略撤退 > S3 > S4 > 一時停止。
 PRIORITY = ("S5", "S2", "S3", "S4", "S1")
+# S1/S2/S4/S5 は全量を現金にしてから halt.json を書く。
+# S3（連続失敗・鮮度異常・シグナル不一致）は売らない。実行やデータの経路が
+# 壊れているので、未検証の価格で手仕舞いするのは危険。アラートを出して人が決める。
+LIQUIDATING_CONDITIONS = ("S1", "S2", "S4", "S5")
 
 
 def _home() -> Path:
@@ -41,8 +45,8 @@ def load_halt():
     return data
 
 
-def set_halt(condition: str, reason: str, triggered_at: dt.datetime | None = None):
-    """より優先の条件だけが既存のフラグを上書きする。"""
+def set_halt(condition: str, reason: str, triggered_at: dt.datetime | None = None, liquidation_failed: bool = False):
+    """より優先の条件だけが既存のフラグを上書きする。手仕舞い失敗は印だけ残す。"""
     if condition not in PRIORITY:
         raise ValueError(condition)
     current = load_halt()
@@ -54,6 +58,8 @@ def set_halt(condition: str, reason: str, triggered_at: dt.datetime | None = Non
         "reason": reason,
         "triggered_at": when.isoformat(),
     }
+    if liquidation_failed:
+        data["liquidation_failed"] = True
     path = halt_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
@@ -87,6 +93,7 @@ def note_failure(day: dt.date) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"count": count, "last_day": day_s}, ensure_ascii=False))
     if count >= 2:
+        # S3 はここでフラグだけ書く。売らない（この経路は価格を検証できていない）。
         set_halt("S3", f"実行失敗が{count}日連続（{day_s}）")
     return count
 
