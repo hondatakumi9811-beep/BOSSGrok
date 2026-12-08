@@ -2,12 +2,13 @@
   "initial_jpy": 1000000.0,
   "cash_jpy": 1000000.0,
   "btc": 0.0,
-  "last_bar": "2026-12-06",
+  "last_bar": "2026-12-07",
   "trades": [],
   "created": "2026-12-05 09:57:27 JST",
   "benchmark": {
     "start_bar": "2026-12-04",
     "start_close": 7332087.0,
     "initial_jpy": 1000000.0
-  }
+  },
+  "peak_equity_jpy": 1000000.0
 }
