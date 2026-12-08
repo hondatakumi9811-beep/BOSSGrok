@@ -81,6 +81,8 @@ jobs:
           PY
           git commit -F /tmp/commit-msg.txt
           git status --short
+          # 遅れた定期実行が先に state を push していても、その上に載せてから push する。
+          git pull --rebase origin "${GITHUB_REF_NAME}"
           set +e
           git push origin "HEAD:${GITHUB_REF_NAME}"
           pushed=$?

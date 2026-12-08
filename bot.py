@@ -88,6 +88,48 @@ def bar_date(b):
     return dt.datetime.fromtimestamp(b["ts"] / 1000, dt.timezone.utc).strftime("%Y-%m-%d")
 
 
+def run_delay_min(now_utc: dt.datetime, bar) -> float:
+    """実行時刻から「足の確定 + 10分」までの遅れ（分）。
+
+    足の確定は開始時刻の24時間後（翌 00:00 UTC）。予定判定はその10分後。
+    正の値は予定より遅い。テストでは --now を実行時刻にする。
+    """
+    close_at = dt.datetime.fromtimestamp((bar["ts"] + DAY_MS) / 1000, dt.timezone.utc)
+    due = close_at + dt.timedelta(minutes=10)
+    return round((now_utc - due).total_seconds() / 60.0, 1)
+
+
+def logged_bar_dates():
+    """decisions.jsonl に一度でも出た足。再判定しない。"""
+    found = set()
+    path = LOGDIR / "decisions.jsonl"
+    if not path.exists():
+        return found
+    for ln in path.read_text().splitlines():
+        if not ln.strip():
+            continue
+        try:
+            rec = json.loads(ln)
+        except ValueError:
+            continue
+        if rec.get("bar_utc"):
+            found.add(rec["bar_utc"])
+    return found
+
+
+def bars_to_judge(done, last_bar, logged):
+    """last_bar より後で、ログに無い確定足を古い順。初回（last_bar 無し）は最新の1本だけ。"""
+    if not last_bar:
+        return [done[-1]]
+    pending = []
+    for bar in done:
+        day = bar_date(bar)
+        if day <= last_bar or day in logged:
+            continue
+        pending.append(bar)
+    return pending
+
+
 def load_state(capital):
     if STATE.exists():
         return json.loads(STATE.read_text())
@@ -196,97 +238,115 @@ def run(args):
 
     bars = fetch_bars(now_utc) if not args.data_file else json.loads(Path(args.data_file).read_text())
     done = validate(bars, now_utc)
-    latest = done[-1]; latest_date = bar_date(latest)
-
+    latest = done[-1]
     close = [b["c"] for b in done]; high = [b["h"] for b in done]; low = [b["l"] for b in done]
     avg, subs = composite(close, high, low, DEFAULT_LOOKBACKS)
-    target = target_from_avg(avg[-1], args.signal)
-    sub_now = {n: s[-1] for n, s in zip(DEFAULT_LOOKBACKS, subs)}
+    by_ts = {b["ts"]: i for i, b in enumerate(done)}
 
     st = load_state(args.capital)
-    ask, bid, price_src = market_prices(latest["c"])
-    equity = st["cash_jpy"] + st["btc"] * bid
-    weight = (st["btc"] * bid / equity) if equity > 0 else 0.0
-
-    bm, bh_equity = benchmark(st, latest_date, latest["c"])
-    rec = dict(run_jst=now_jst_str(), mode="dry-run", bar_utc=latest_date, close=latest["c"], sub_signals=sub_now,
-               avg=avg[-1], signal_mode=args.signal, target_weight=target, current_weight=round(weight, 4),
-               equity_jpy=round(equity), price_src=price_src,
-               bh_equity_jpy=bh_equity, bh_start_bar=bm["start_bar"])
-
-    if st["last_bar"] == latest_date and not args.force:
-        rec["action"] = "SKIP(この足は処理済み)"
-        print(json.dumps(rec, ensure_ascii=False)); log_decision(rec)
-        mark_ok(started, latest_date, st, bid)
+    logged = logged_bar_dates()
+    pending = bars_to_judge(done, st.get("last_bar"), logged)
+    if not pending:
+        # 判定済み。ログも state も触らない（追加の cron が空コミットになる）。
         return 0
 
-    halt = load_halt()
-    fresh_halt = None
-    if not halt and not args.check:
-        peak = max(float(st.get("peak_equity_jpy") or 0.0), float(equity))
-        st["peak_equity_jpy"] = peak
-        fresh_halt = assess_stops(
-            equity=equity, peak=peak, paper_target=target, paper_subs=sub_now,
-            close=close, high=high, low=low, mode=args.signal, is_live=False,
-            history=equity_history(latest_date, equity, bh_equity),
-        )
-        if fresh_halt:
-            halt = set_halt(*fresh_halt)
-    if halt:
-        rec["action"] = f"HALT({halt['condition']}): 売買せず"
-        rec["order"] = None
-        rec["halt"] = {k: halt[k] for k in ("condition", "reason", "triggered_at")}
+    ask_now, bid_now, price_src_now = market_prices(latest["c"])
+    saw_fresh_s3 = False
+    for bar in pending:
+        idx = by_ts[bar["ts"]]
+        day = bar_date(bar)
+        target = target_from_avg(avg[idx], args.signal)
+        sub_now = {n: s[idx] for n, s in zip(DEFAULT_LOOKBACKS, subs)}
+        backfilled = bar is not latest
+        if backfilled:
+            nxt = done[idx + 1]
+            ask = bid = float(nxt["o"])
+            price_src = "next_open"
+        else:
+            ask, bid, price_src = ask_now, bid_now, price_src_now
+        equity = st["cash_jpy"] + st["btc"] * bid
+        weight = (st["btc"] * bid / equity) if equity > 0 else 0.0
+        bm, bh_equity = benchmark(st, day, bar["c"])
+        rec = dict(run_jst=now_jst_str(), mode="dry-run", bar_utc=day, close=bar["c"], sub_signals=sub_now,
+                   avg=avg[idx], signal_mode=args.signal, target_weight=target, current_weight=round(weight, 4),
+                   equity_jpy=round(equity), price_src=price_src,
+                   bh_equity_jpy=bh_equity, bh_start_bar=bm["start_bar"],
+                   backfilled=backfilled, run_delay_min=run_delay_min(now_utc, bar))
+
+        halt = load_halt()
+        fresh_halt = None
+        if not halt and not args.check:
+            peak = max(float(st.get("peak_equity_jpy") or 0.0), float(equity))
+            st["peak_equity_jpy"] = peak
+            fresh_halt = assess_stops(
+                equity=equity, peak=peak, paper_target=target, paper_subs=sub_now,
+                close=close[: idx + 1], high=high[: idx + 1], low=low[: idx + 1],
+                mode=args.signal, is_live=False,
+                history=equity_history(day, equity, bh_equity),
+            )
+            if fresh_halt:
+                halt = set_halt(*fresh_halt)
+                if halt["condition"] == "S3":
+                    saw_fresh_s3 = True
+        if halt:
+            rec["action"] = f"HALT({halt['condition']}): 売買せず"
+            rec["order"] = None
+            rec["halt"] = {k: halt[k] for k in ("condition", "reason", "triggered_at")}
+            print(json.dumps(rec, ensure_ascii=False, indent=2))
+            if not args.check:
+                st["last_bar"] = day
+                log_decision(rec)
+                save_state(st)
+                alert("ERROR", f"停止中 {halt['condition']}", halt.get("reason", ""), kind="halt", bar=day)
+            continue
+
+        action = "HOLD"; order = None
+        diff_w = target - weight
+        if abs(diff_w) >= BAND:
+            if diff_w > 0:   # 買い
+                spend = min(st["cash_jpy"], diff_w * equity)
+                qty = math.floor(spend / (ask * (1 + SLIP) * (1 + FEE)) / MIN_LOT) * MIN_LOT
+                if qty >= MIN_LOT - 1e-12:
+                    px = ask * (1 + SLIP); cost = qty * px * (1 + FEE)
+                    order = dict(side="BUY", qty=round(qty, 4), price=round(px), fee_jpy=round(qty * px * FEE), jpy=round(cost))
+                    if backfilled:
+                        order["ticker_fill_jpy"] = round(ask_now * (1 + SLIP))
+                        order["fill_diff_jpy"] = order["ticker_fill_jpy"] - order["price"]
+                    if not args.check:
+                        st["cash_jpy"] -= cost; st["btc"] += qty
+                else:
+                    action = "HOLD(最小ロット未満)"
+            else:            # 売り
+                qty = st["btc"] if target == 0 else math.floor(min(st["btc"], -diff_w * equity / bid) / MIN_LOT) * MIN_LOT
+                if qty >= MIN_LOT - 1e-12:
+                    px = bid * (1 - SLIP); proceeds = qty * px * (1 - FEE)
+                    order = dict(side="SELL", qty=round(qty, 8), price=round(px), fee_jpy=round(qty * px * FEE), jpy=round(proceeds))
+                    if backfilled:
+                        order["ticker_fill_jpy"] = round(bid_now * (1 - SLIP))
+                        order["fill_diff_jpy"] = order["ticker_fill_jpy"] - order["price"]
+                    if not args.check:
+                        st["cash_jpy"] += proceeds; st["btc"] -= qty
+                        if st["btc"] < MIN_LOT: st["btc"] = 0.0
+        if order:
+            action = f"{order['side']} {order['qty']} BTC @ {order['price']:,} (手数料{order['fee_jpy']:,}円)"
+        rec["action"] = action; rec["order"] = order
+        rec["paper_after"] = dict(cash_jpy=round(st["cash_jpy"]), btc=st["btc"],
+                                  equity_jpy=round(st["cash_jpy"] + st["btc"] * bid))
         print(json.dumps(rec, ensure_ascii=False, indent=2))
         if args.check:
-            return 0
-        st["last_bar"] = latest_date
-        log_decision(rec)
-        save_state(st)
-        mark_ok(started, latest_date, st, bid)
-        alert("ERROR", f"停止中 {halt['condition']}", halt.get("reason", ""), kind="halt", bar=latest_date)
-        if fresh_halt and halt["condition"] == "S3":
-            return 4
-        return 0
+            continue
+        if order:
+            st["trades"].append(dict(rec_time=now_jst_str(), bar=day, **order))
+            alert("INFO", f"[DRY-RUN] 売買シグナル {order['side']}", f"{action} / 判定足={day} 合成={avg[idx]:.2f} {sub_now}")
+            if os.environ.get("NOTIFY_TRADES") == "1":
+                alert("WARN", f"[DRY-RUN] {order['side']}", action, bar=day)
+        st["last_bar"] = day
+        save_state(st); log_decision(rec)
 
-    action = "HOLD"; order = None
-    diff_w = target - weight
-    if abs(diff_w) >= BAND:
-        if diff_w > 0:   # 買い
-            spend = min(st["cash_jpy"], diff_w * equity)
-            qty = math.floor(spend / (ask * (1 + SLIP) * (1 + FEE)) / MIN_LOT) * MIN_LOT
-            if qty >= MIN_LOT - 1e-12:
-                px = ask * (1 + SLIP); cost = qty * px * (1 + FEE)
-                order = dict(side="BUY", qty=round(qty, 4), price=round(px), fee_jpy=round(qty * px * FEE), jpy=round(cost))
-                if not args.check:
-                    st["cash_jpy"] -= cost; st["btc"] += qty
-            else:
-                action = "HOLD(最小ロット未満)"
-        else:            # 売り
-            qty = st["btc"] if target == 0 else math.floor(min(st["btc"], -diff_w * equity / bid) / MIN_LOT) * MIN_LOT
-            if qty >= MIN_LOT - 1e-12:
-                px = bid * (1 - SLIP); proceeds = qty * px * (1 - FEE)
-                order = dict(side="SELL", qty=round(qty, 8), price=round(px), fee_jpy=round(qty * px * FEE), jpy=round(proceeds))
-                if not args.check:
-                    st["cash_jpy"] += proceeds; st["btc"] -= qty
-                    if st["btc"] < MIN_LOT: st["btc"] = 0.0
-    if order:
-        action = f"{order['side']} {order['qty']} BTC @ {order['price']:,} (手数料{order['fee_jpy']:,}円)"
-    rec["action"] = action; rec["order"] = order
-    rec["paper_after"] = dict(cash_jpy=round(st["cash_jpy"]), btc=st["btc"], equity_jpy=round(st["cash_jpy"] + st["btc"] * bid))
-
-    print(json.dumps(rec, ensure_ascii=False, indent=2))
     if args.check:
         return 0
-    if order:
-        st["trades"].append(dict(rec_time=now_jst_str(), bar=latest_date, **order))
-        alert("INFO", f"[DRY-RUN] 売買シグナル {order['side']}", f"{action} / 判定足={latest_date} 合成={avg[-1]:.2f} {sub_now}")
-        # 売買が発生した日はWebhookにもINFO通知したい場合: 下を有効化
-        if os.environ.get("NOTIFY_TRADES") == "1":
-            alert("WARN", f"[DRY-RUN] {order['side']}", action)
-    st["last_bar"] = latest_date
-    save_state(st); log_decision(rec)
-    mark_ok(started, latest_date, st, bid)
-    return 0
+    mark_ok(started, st.get("last_bar") or bar_date(latest), st, bid_now)
+    return 4 if saw_fresh_s3 else 0
 
 
 def mark_ok(started, latest_date, st, px):
