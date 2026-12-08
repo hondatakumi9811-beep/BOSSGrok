@@ -4,5 +4,10 @@
   "btc": 0.0,
   "last_bar": "2026-12-06",
   "trades": [],
-  "created": "2026-12-05 09:57:27 JST"
+  "created": "2026-12-05 09:57:27 JST",
+  "benchmark": {
+    "start_bar": "2026-12-04",
+    "start_close": 7332087.0,
+    "initial_jpy": 1000000.0
+  }
 }

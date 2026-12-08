@@ -93,6 +93,33 @@ def load_state(capital):
     return dict(initial_jpy=capital, cash_jpy=float(capital), btc=0.0, last_bar=None, trades=[], created=now_jst_str())
 
 
+def _first_logged_bar():
+    path = LOGDIR / "decisions.jsonl"
+    if not path.exists():
+        return None
+    for ln in path.read_text().splitlines():
+        try:
+            r = json.loads(ln)
+        except ValueError:
+            continue
+        if r.get("bar_utc") and r.get("close"):
+            return dict(start_bar=r["bar_utc"], start_close=float(r["close"]))
+    return None
+
+
+def benchmark(st, bar, close):
+    """買い持ちベンチマーク（並走記録）。基準は最初の判定足の終値で、初期資金と同額からスタート。
+    基準は state に保存し、以降は変えない。評価額 = 初期資金 × その足の終値 / 基準終値（売買コストなし）。"""
+    bm = st.get("benchmark")
+    if not bm:
+        # 既存の運用に後から足す場合は、ログの最初の判定足を基準にする
+        bm = _first_logged_bar() or dict(start_bar=bar, start_close=float(close))
+        bm = dict(start_bar=bm["start_bar"], start_close=float(bm["start_close"]),
+                  initial_jpy=float(st["initial_jpy"]))
+        st["benchmark"] = bm
+    return bm, round(bm["initial_jpy"] * float(close) / bm["start_close"])
+
+
 def save_state(s):
     STATE.parent.mkdir(parents=True, exist_ok=True)
     tmp = STATE.with_suffix(".tmp"); tmp.write_text(json.dumps(s, indent=2, ensure_ascii=False)); tmp.replace(STATE)
@@ -157,9 +184,11 @@ def run(args):
     equity = st["cash_jpy"] + st["btc"] * bid
     weight = (st["btc"] * bid / equity) if equity > 0 else 0.0
 
+    bm, bh_equity = benchmark(st, latest_date, latest["c"])
     rec = dict(run_jst=now_jst_str(), mode="dry-run", bar_utc=latest_date, close=latest["c"], sub_signals=sub_now,
                avg=avg[-1], signal_mode=args.signal, target_weight=target, current_weight=round(weight, 4),
-               equity_jpy=round(equity), price_src=price_src)
+               equity_jpy=round(equity), price_src=price_src,
+               bh_equity_jpy=bh_equity, bh_start_bar=bm["start_bar"])
 
     if st["last_bar"] == latest_date and not args.force:
         rec["action"] = "SKIP(この足は処理済み)"
