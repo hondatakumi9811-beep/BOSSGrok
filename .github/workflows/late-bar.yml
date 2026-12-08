@@ -1,0 +1,38 @@
+# 03:00 UTC を過ぎて、当日 00:00 UTC に確定した足の判定が無ければ遅れ Issue を出す。
+# Watchdog の 30 時間とは別。cron 自体が遅れても、watchdog 側でも同じ確認をする。
+name: 当日判定の遅れ
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: btc-trend-late-bar
+  cancel-in-progress: false
+
+jobs:
+  late:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Alert if today's closed bar has no decision
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 late_bar.py

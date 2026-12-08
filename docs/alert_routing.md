@@ -23,7 +23,7 @@ Issue を作っただけでは、所有者の Gmail には届かなかった（�
 | フィールド | 内容 |
 |---|---|
 | `level` | INFO / WARN / ERROR / CRITICAL |
-| `kind` | `test` / `stale` / `watchdog` / `halt` / `failure` |
+| `kind` | `test` / `stale` / `watchdog` / `halt` / `failure` / `delay` |
 | `bar` | 判定足（分かるとき。無ければ null） |
 | `message` | 本文 |
 | `run_url` | その Actions 実行の URL（手元実行なら空） |
@@ -36,6 +36,12 @@ Discord や Slack が読める `content` と `text` も同じ POST に入れる�
 Discord の Webhook URL を `ALERT_WEBHOOK_URL` に入れれば、上の POST をそのまま受け取れる。サーバー側で Webhook を作り、その URL を Secret にする作業が要る。
 
 **Discord は必須ではない。** 担当の付け外しでメールが届く。Webhook は、ボットのエンドポイントや Discord を足したくなったときの追加である。
+
+## 遅れ（当日の判定が来ない）
+
+03:00 UTC（12:00 JST）を過ぎて、その日 00:00 UTC に確定した足（日付は昨日 UTC）の行が `logs/decisions.jsonl` に無ければ、標題 `[遅延] 当日判定未着地 <足の日付>` の Issue を出す。ラベルは `alert`、担当は `hondatakumi9811-beep`。同じ足の open issue が既にあれば作らない（担当の付け直しもしない）。
+
+起動は `0 3 * * *` と、デッドマン監視の各実行（cron 自体が遅れても、03:00 UTC を過ぎていれば同じ確認をする）。Watchdog の 30 時間は変えない。この Issue は **遅れの記録** であり、キャッチアップを止める理由ではない。実アラートが一度は発火したことの確認には数える。
 
 ## ワークフロー側
 

@@ -45,6 +45,8 @@ def _kind(level: str, title: str, kind: str | None) -> str:
         return kind
     if title.startswith("TEST"):
         return "test"
+    if title.startswith("[遅延]"):
+        return "delay"
     if "STALE" in title or "データ異常" in title:
         return "stale"
     if "デッドマン" in title or "watchdog" in title.lower():
@@ -85,6 +87,8 @@ def _gh(method: str, url: str, token: str, payload=None):
 
 
 def _issue_title(level: str, title: str) -> str:
+    if title.startswith("[遅延]"):
+        return title[:200]
     return f"[{level}] btc-trend: {title}"[:200]
 
 

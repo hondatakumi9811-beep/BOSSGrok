@@ -38,3 +38,12 @@ jobs:
           WATCHDOG_MAX_AGE_H: "30"
           PYTHONDONTWRITEBYTECODE: "1"
         run: python3 watchdog.py
+
+      - name: Late-bar check (does not change the 30h result)
+        if: always()
+        continue-on-error: true
+        env:
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 late_bar.py --soft
