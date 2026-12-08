@@ -132,6 +132,87 @@ def _public_closes(bars):
     return out
 
 
+def assumed_backtest_fill(next_open: float, signal_close: float) -> float:
+    """バックテストの約定はシグナル足の終値ではなく、翌足の始値。コスト項は別。"""
+    del signal_close
+    return float(next_open)
+
+
+def drift_from_assumption(assumed: float, runtime: float):
+    """(c)−(a) を円と % で返す。% は (a) に対する割合。"""
+    diff = float(runtime) - float(assumed)
+    pct = diff / float(assumed) * 100.0 if assumed else 0.0
+    return diff, pct
+
+
+def drift_summary(diffs):
+    """平均、平均絶対値、最大絶対値。"""
+    xs = [float(x) for x in diffs]
+    if not xs:
+        return None
+    return {
+        "mean": sum(xs) / len(xs),
+        "mean_abs": sum(abs(x) for x in xs) / len(xs),
+        "max_abs": max(abs(x) for x in xs),
+    }
+
+
+def candle_open_at(rows, when_ms: int, width_ms: int):
+    """when を含む足の始値。rows は [o,h,l,c,v,ts]。"""
+    chosen = None
+    for row in rows:
+        ts = int(row[5])
+        if ts <= when_ms < ts + width_ms:
+            chosen = float(row[0])
+        elif ts > when_ms and chosen is not None:
+            break
+    return chosen
+
+
+def _fetch_ohlcv(kind: str, date: str):
+    import urllib.request
+    req = urllib.request.Request(
+        f"https://public.bitbank.cc/btc_jpy/candlestick/{kind}/{date}",
+        headers={"User-Agent": "btc-trend-weekly/1.0"},
+    )
+    with urllib.request.urlopen(req, timeout=20) as r:
+        payload = json.load(r)
+    return payload["data"]["candlestick"][0]["ohlcv"]
+
+
+def _daily_opens(bars):
+    years = sorted({int(b[:4]) for b in bars} | {int(b[:4]) + 1 for b in bars})
+    out = {}
+    for year in years:
+        try:
+            rows = _fetch_ohlcv("1day", str(year))
+        except Exception:
+            continue
+        for o, _h, _l, _c, _v, ts in rows:
+            day = dt.datetime.fromtimestamp(int(ts) / 1000, dt.timezone.utc).strftime("%Y-%m-%d")
+            out[day] = float(o)
+    return out
+
+
+def runtime_price(when: dt.datetime):
+    """実行時刻の公開価格。1分足の始値、無ければ1時間足の始値。"""
+    day = when.astimezone(dt.timezone.utc).strftime("%Y%m%d")
+    when_ms = int(when.timestamp() * 1000)
+    try:
+        px = candle_open_at(_fetch_ohlcv("1min", day), when_ms, 60_000)
+        if px is not None:
+            return px, "1min"
+    except Exception:
+        pass
+    try:
+        px = candle_open_at(_fetch_ohlcv("1hour", day), when_ms, 3_600_000)
+        if px is not None:
+            return px, "1hour"
+    except Exception:
+        pass
+    return None, None
+
+
 def _week_of(day: dt.date):
     iso = day.isocalendar()
     monday = day - dt.timedelta(days=iso.weekday - 1)
@@ -387,6 +468,57 @@ def build(as_of: dt.date | None = None):
         A("0.1% 超: " + ("なし" if not flagged else ", ".join(flagged)))
     else:
         A("公開ローソク足を取り直せなかった。" + (f" ({pub_err})" if pub_err else ""))
+    A("")
+    A("## 約定価格のずれ（実行の遅れ）")
+    A("")
+    A("バックテストは、シグナル足の終値で判定し、**翌足の始値**で約定する（`backtest.py` の `simulate`。スリッページ 0.10% は始値とは別のコスト項）。")
+    A("ペーパー bot は、注文があるとき実行時のティッカー（買い=ask×1.001、売り=bid×0.999）を使う。HOLD では注文が無く、約定価格は記録されていない。")
+    A("このずれは測るだけである。ペーパーの約定を翌始値に変えると、v1 セクション6のコスト前提を変えることになるので、約定の作り方は変えていない。実行時価格は、もともと注文時に使っている。")
+    A("")
+    A("| 足 | (a) 翌足の始値 | (b) ペーパー約定 | (c) 実行時刻の価格 | 出典 | (c)−(a) 円 | (c)−(a) % |")
+    A("|---|---|---|---|---|---|---|")
+    next_bars = []
+    for r in week_records:
+        if r.get("bar_utc"):
+            nxt = (dt.date.fromisoformat(r["bar_utc"]) + dt.timedelta(days=1)).isoformat()
+            next_bars.append(nxt)
+    try:
+        opens = _daily_opens(next_bars) if next_bars else {}
+        open_err = None
+    except Exception as e:  # noqa
+        opens = {}
+        open_err = f"{type(e).__name__}: {e}"
+    slip_diffs = []
+    if opens or not next_bars:
+        for r in week_records:
+            bar = r.get("bar_utc")
+            if not bar or not r.get("run_jst"):
+                continue
+            nxt = (dt.date.fromisoformat(bar) + dt.timedelta(days=1)).isoformat()
+            assumed = opens.get(nxt)
+            order = r.get("order") or None
+            paper_px = None if not order else order.get("price")
+            run_utc, _src = _choose_start(r, starts)
+            runtime, src = runtime_price(run_utc)
+            if assumed is None or runtime is None:
+                A(f"| {bar} {r.get('action')} | {'' if assumed is None else _yen(assumed)} | {'なし' if paper_px is None else _yen(paper_px)} |  |  |  |  |")
+                continue
+            diff, pct = drift_from_assumption(assumed, runtime)
+            slip_diffs.append(diff)
+            paper_cell = "なし（HOLD）" if paper_px is None else _yen(paper_px)
+            A(f"| {bar} {r.get('action')} | {_yen(assumed)} | {paper_cell} | {_yen(runtime)} | {src} | {diff:,.0f} | {pct:.3f}% |")
+        A("")
+        summary = drift_summary(slip_diffs)
+        if summary:
+            A(f"- (c)−(a) の平均: {summary['mean']:,.0f} 円")
+            A(f"- (c)−(a) の平均絶対値: {summary['mean_abs']:,.0f} 円")
+            A(f"- (c)−(a) の最大絶対値: {summary['max_abs']:,.0f} 円")
+        else:
+            A("実行時刻の価格か翌足の始値が取れず、(c)−(a) は計算していない。")
+        A("")
+        A("HOLD の (b) は空である。仮にその時刻に成行なら、参照は (c) で、そこへバックテストと同じ 0.10% のスリッページを足す。その 0.10% は両方に元からあるので、上の差には入れていない。")
+    else:
+        A("翌足の始値を取れなかった。" + (f" ({open_err})" if open_err else ""))
     A("")
     A("## 欠落と重複")
     A("")
