@@ -63,8 +63,8 @@ python3 bot.py               # ドライラン（ペーパー口座を更新。�
 本番のスケジュールはこのリポジトリの GitHub Actions。手元で動かす例だけ `crontab.example` に残してある。ワークフローが呼ぶのは `python3 bot.py --dry-run` だけで、**`--live` は渡さない**。APIキーも発注もない。
 
 ### 日次ペーパートレード（`.github/workflows/paper-trade.yml`）
-- **00:10 UTC（日本時間 09:10）** にドライラン。bitbank の日足は UTC 0:00（JST 9:00）に確定する。
-- **00:40 UTC（日本時間 09:40）** にリトライ。先の実行が同じ足を処理済みなら bot が `SKIP` するので二重に売買しない。
+- **00:10 UTC（日本時間 09:10）** と **00:40 UTC** にドライランする。加えて **01:10 / 03:10 / 06:10 / 09:10 / 15:10 UTC** でも起動する。GitHub のスケジュールは数時間遅れることがあり、遅れた回が取りこぼした足を古い順に埋める。
+- すでに判定した足は再判定しない。その回は `state/` も `logs/` も変えないので、コミットは出ない。
 - Actions タブの **Run workflow**（`workflow_dispatch`）でも同じドライランを手動実行できる。
 - 同時に重ならないよう concurrency group `btc-trend-paper` で待つ（実行中のジョブはキャンセルしない）。
 - 権限は **`contents: write`**（state/logs の push）と **`issues: write`**（失敗時の Issue）。

@@ -5,8 +5,13 @@ name: 日次ペーパートレード
 
 on:
   schedule:
-    - cron: "10 0 * * *" # 00:10 UTC = 09:10 JST
-    - cron: "40 0 * * *" # 00:40 UTC = 09:40 JST retry
+    - cron: "10 0 * * *"  # 00:10 UTC = 09:10 JST
+    - cron: "40 0 * * *"  # 00:40 UTC = 09:40 JST
+    - cron: "10 1 * * *"  # 01:10 UTC 遅れのやり直し
+    - cron: "10 3 * * *"  # 03:10 UTC
+    - cron: "10 6 * * *"  # 06:10 UTC
+    - cron: "10 9 * * *"  # 09:10 UTC
+    - cron: "10 15 * * *" # 15:10 UTC
   workflow_dispatch:
 
 # contents: write は state/ と logs/ を実行ブランチへ戻すため。
