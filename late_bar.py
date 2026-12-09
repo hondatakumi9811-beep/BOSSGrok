@@ -13,8 +13,9 @@ from urllib.parse import urlencode
 
 from notify import alert
 
-HOME = Path(os.environ.get("BTC_TREND_HOME", Path(__file__).parent))
-LOG = HOME / "logs" / "decisions.jsonl"
+def _log_path() -> Path:
+    home = Path(os.environ.get("BTC_TREND_HOME", Path(__file__).resolve().parent))
+    return home / "logs" / "decisions.jsonl"
 
 
 def due_bar(now_utc: dt.datetime):
@@ -27,7 +28,8 @@ def due_bar(now_utc: dt.datetime):
     return (now_utc.date() - dt.timedelta(days=1)).isoformat()
 
 
-def has_decision(bar: str, path: Path = LOG) -> bool:
+def has_decision(bar: str, path: Path | None = None) -> bool:
+    path = path or _log_path()
     if not path.exists():
         return False
     for ln in path.read_text().splitlines():
@@ -66,9 +68,7 @@ def open_delay_exists(bar: str) -> bool:
     return False
 
 
-def main():
-    soft = "--soft" in sys.argv
-    now = dt.datetime.now(dt.timezone.utc)
+def run(now: dt.datetime, soft: bool = False) -> int:
     bar = due_bar(now)
     if bar is None:
         print("03:00 UTC 前なので遅れ判定はしない")
@@ -89,6 +89,10 @@ def main():
     )
     print(f"遅れ Issue を依頼 bar={bar}")
     return 0 if soft else 1
+
+
+def main():
+    return run(dt.datetime.now(dt.timezone.utc), soft="--soft" in sys.argv)
 
 
 if __name__ == "__main__":

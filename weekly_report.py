@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""週次オペレーション報告。ルールベース。AI不使用。売買はしない。
+"""週次オペレーション報告。ルールベース。AI不使用。
+
+通常は売買しない。前提死-P1/P2/P3 が当たったときだけ、HALT_LIQUIDATE と同じ売りで現金にして halt する。
 
 最新の判定足が属する ISO 週を、その足まで書いて reports/weekly/YYYY-Www.md に保存する。
 シグナル不一致（v1 の P2）があるときは終了コード 2。取得できなかっただけのときは 0。
@@ -577,13 +579,127 @@ def build(as_of: dt.date | None = None):
             A(f"| {bar} | {_yen(prim[bar].get('close'))} | {_yen(got['close'])} |")
         A("")
     A("P1〜P4 が評価期間の終わり（2027-01-01）まで満たすかは、この週の報告だけでは決まらない。")
+    A("")
+    premise = _premise_status(records)
+    _write_premise_section(A, premise)
     text = "\n".join(lines) + "\n"
     dest = ROOT / "reports" / "weekly" / f"{year}-W{week:02d}.md"
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(text)
     print("wrote", dest)
     print("P1", p1, "P2", p2, "P3", p3, "P4", p4)
+    print("premise", premise["p1"], premise["p2"], premise["p3"], premise["fired"])
+    enforce_premise_dead(ROOT, premise, latest.isoformat() if records else None)
     return 2 if mismatches else 0
+
+
+def _equity_series(records):
+    chosen = {}
+    for r in records:
+        bar = r.get("bar_utc")
+        if not bar or str(r.get("action", "")).startswith("SKIP"):
+            continue
+        if r.get("equity_jpy") is None or r.get("bh_equity_jpy") is None:
+            continue
+        chosen[bar] = r
+    rows = [chosen[b] for b in sorted(chosen)]
+    strat = [float(r["equity_jpy"]) for r in rows]
+    bh = [float(r["bh_equity_jpy"]) for r in rows]
+    sret = [strat[i] / strat[i - 1] - 1 for i in range(1, len(strat)) if strat[i - 1]]
+    bret = [bh[i] / bh[i - 1] - 1 for i in range(1, len(bh)) if bh[i - 1]]
+    n = min(len(sret), len(bret))
+    return sret[-n:], bret[-n:], (strat[-1] if strat else 0.0), (max(strat) if strat else 0.0)
+
+
+def _premise_status(records):
+    from premise_dead import evaluate_premise_dead, round_trip_returns
+    sret, bret, equity_now, peak = _equity_series(records)
+    trades = []
+    state_path = ROOT / "state" / "paper_state.json"
+    if state_path.exists():
+        trades = json.loads(state_path.read_text()).get("trades") or []
+    return evaluate_premise_dead(sret, bret, equity_now, peak, round_trip_returns(trades))
+
+
+def _write_premise_section(A, premise):
+    A("## 前提死（v1.1）")
+    A("")
+    A("定義は `docs/acceptance_criteria.md` の追補。S1〜S5 の線は変えない。180日本の日次リターンが無いとき、前提死-P1 はデータ不足で発火しない。")
+    A("")
+    if premise["p1"] == "insufficient_data":
+        p1s = "データ不足（180日未満）。発火しない"
+    elif premise["p1"] == "fire":
+        p1s = "発火"
+    else:
+        p1s = "未発火"
+    trail = premise["trail_pp"]
+    comp = premise["compression"]
+    trail_s = "—" if trail is None else f"{trail:.1f} ポイント"
+    comp_s = "—" if comp is None else f"{comp * 100:.1f} ポイント"
+    A(f"- 直近180日のリターン差（買い持ち − 戦略）: {trail_s}")
+    A(f"- 最大DDの圧縮（買い持ちの大きさ − 戦略の大きさ）: {comp_s}")
+    A(f"- いまのDD（ピークから）: {premise['current_dd']:.1%}")
+    A(f"- 負け往復の連続: {premise['losing_streak']} 本")
+    A(f"- 前提死-P1: {p1s}")
+    A(f"- 前提死-P2: {'発火' if premise['p2']=='fire' else '未発火'}")
+    A(f"- 前提死-P3: {'発火' if premise['p3']=='fire' else '未発火'}")
+    if premise["fired"]:
+        A("- 当たったので、現金にして halt する。再開はたくみくんのレビューのあと。")
+    A("")
+
+
+def enforce_premise_dead(root, premise, bar, bid=None, is_live=False):
+    """当たったときだけ現金化して halt を書く。当たっていなければファイルを触らない。
+
+    ペーパーの売りは HALT_LIQUIDATE と同じ（bid×0.999、手数料 0.10%）。
+    実弾の売りは同じ関数の失敗分岐（1回だけ試し、liquidation_failed を残して再試行しない）。
+    週次のジョブはペーパーなので is_live=False。
+    """
+    if not premise["fired"]:
+        return None
+    os.environ["BTC_TREND_HOME"] = str(root)
+    from halt import load_halt, set_halt
+    if load_halt():
+        print("premise dead while halt already set; leave the existing halt")
+        return None
+    state_path = Path(root) / "state" / "paper_state.json"
+    st = json.loads(state_path.read_text()) if state_path.exists() else {
+        "cash_jpy": 0.0, "btc": 0.0, "trades": [], "last_bar": bar,
+    }
+    cid = "PREMISE_DEAD_" + premise["fired"][0]
+    why = (
+        "前提が死んだ（" + ", ".join(premise["fired"]) + "）。"
+        "docs/reviews にレビューを書き、再開はたくみくんが決める。"
+    )
+    order = None
+    failed = False
+    if float(st.get("btc") or 0) > 0:
+        from bot import liquidate_for_halt
+        if bid is None:
+            from bot import market_prices
+            _ask, bid, _src = market_prices(float(st.get("last_close") or 0) or 1.0)
+        order, failed = liquidate_for_halt(st, float(bid), cid, is_live=is_live)
+    halt = set_halt(cid, why, liquidation_failed=failed)
+    if order and not failed:
+        st.setdefault("trades", []).append(order)
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps(st, ensure_ascii=False, indent=2))
+    log_path = Path(root) / "logs" / "decisions.jsonl"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    rec = {
+        "run_jst": dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).strftime("%Y-%m-%d %H:%M:%S JST"),
+        "bar_utc": bar,
+        "action": f"HALT_LIQUIDATE_{cid}" if order and not failed else f"HALT({cid}): 売買せず",
+        "order": order,
+        "halt": halt,
+        "premise": premise["fired"],
+    }
+    with log_path.open("a") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    from notify import alert
+    title = f"前提死の手仕舞い失敗 {cid}" if failed else f"前提死 {cid}"
+    alert("ERROR", title, why + " ひな型は docs/reviews/TEMPLATE_premise_dead.md。", kind="halt", bar=bar)
+    return halt
 
 
 if __name__ == "__main__":

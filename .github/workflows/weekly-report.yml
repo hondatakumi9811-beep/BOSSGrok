@@ -1,4 +1,5 @@
-# Monday 00:30 UTC. Rule-based weekly ops report. No orders, no --live.
+# Monday 00:30 UTC. Rule-based weekly ops report. No --live.
+# Premise-dead (P1-P3) may paper-liquidate and commit halt state. Otherwise no orders.
 name: 週次オペレーション報告
 
 on:
@@ -9,6 +10,7 @@ on:
 permissions:
   contents: write
   actions: read
+  issues: write
 
 concurrency:
   group: btc-trend-weekly
@@ -49,11 +51,18 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -- reports/weekly
+          # Premise-dead halt only. Unchanged files stay out of the commit.
+          for f in state/halt.json state/paper_state.json logs/decisions.jsonl logs/alerts.log; do
+            if [ -f "$f" ]; then
+              git add -- "$f"
+            fi
+          done
           if git diff --cached --quiet; then
             echo "No report changes"
             exit 0
           fi
           git commit -m "chore: weekly ops report"
+          git pull --rebase origin "${GITHUB_REF_NAME}"
           git push origin "HEAD:${GITHUB_REF_NAME}" || {
             git pull --rebase origin "${GITHUB_REF_NAME}"
             git push origin "HEAD:${GITHUB_REF_NAME}"

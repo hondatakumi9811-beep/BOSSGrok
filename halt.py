@@ -21,6 +21,8 @@ PRIORITY = ("S5", "S2", "S3", "S4", "S1")
 # S3（連続失敗・鮮度異常・シグナル不一致）は売らない。実行やデータの経路が
 # 壊れているので、未検証の価格で手仕舞いするのは危険。アラートを出して人が決める。
 LIQUIDATING_CONDITIONS = ("S1", "S2", "S4", "S5")
+# 前提死は S1〜S5 の優先順の外。S のフラグが既にあるときは上書きしない。
+PREMISE_IDS = ("PREMISE_DEAD_P1", "PREMISE_DEAD_P2", "PREMISE_DEAD_P3")
 
 
 def _home() -> Path:
@@ -47,11 +49,20 @@ def load_halt():
 
 def set_halt(condition: str, reason: str, triggered_at: dt.datetime | None = None, liquidation_failed: bool = False):
     """より優先の条件だけが既存のフラグを上書きする。手仕舞い失敗は印だけ残す。"""
-    if condition not in PRIORITY:
+    if condition not in PRIORITY and condition not in PREMISE_IDS:
         raise ValueError(condition)
     current = load_halt()
-    if current and PRIORITY.index(condition) >= PRIORITY.index(current["condition"]):
-        return current
+    if current:
+        cur = current["condition"]
+        if cur in PRIORITY and condition in PRIORITY:
+            if PRIORITY.index(condition) >= PRIORITY.index(cur):
+                return current
+        elif cur in PRIORITY:
+            return current
+        elif condition in PRIORITY:
+            pass
+        else:
+            return current
     when = triggered_at or dt.datetime.now(dt.timezone.utc)
     data = {
         "condition": condition,

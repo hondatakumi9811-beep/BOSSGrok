@@ -217,7 +217,7 @@ def liquidate_for_halt(st, bid, condition: str, is_live: bool):
     戻り値は (order or None, failed)。現金なら order は None。失敗しても繰り返さない。
     S3 からは呼ばない。
     """
-    if condition not in LIQUIDATING_CONDITIONS:
+    if condition not in LIQUIDATING_CONDITIONS and not str(condition).startswith("PREMISE_DEAD_"):
         raise ValueError(condition)
     if st["btc"] < MIN_LOT - 1e-12:
         return None, False
